@@ -287,7 +287,7 @@ async fn push_branch(
             String::from_utf8_lossy(&commit.stderr).trim()
         )));
     }
-    let push = run_repo(&["push", "origin", &format!("HEAD:{branch}")])
+    let push = run_repo(&["push", "--force", "origin", &format!("HEAD:{branch}")])
         .output()
         .await
         .map_err(|err| PrError::Git(err.to_string()))?;
