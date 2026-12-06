@@ -167,11 +167,18 @@ pub async fn create(
     .fetch_one(&mut *tx)
     .await?;
 
+    let loaded = crate::service_context::load(&mut tx, service_id, user.tenant_id).await?;
+    let (service_access, password_ref) = match loaded {
+        Some((access, id)) => (Some(access), id),
+        None => (None, None),
+    };
+    let job_context = service_access.map(|access| json!({ "service_access": access }));
+    let secret_refs: Vec<Uuid> = password_ref.into_iter().collect();
     let job_id: Uuid = sqlx::query_scalar(
         "INSERT INTO jobs
          (tenant_id, kind, state, service_id, scan_id, criticality, priority, max_tokens,
-          deadline_seconds)
-         VALUES ($1,'scan','QUEUED',$2,$3,$4,$5,$6,3600)
+          deadline_seconds, context, secret_refs)
+         VALUES ($1,'scan','QUEUED',$2,$3,$4,$5,$6,3600,$7,$8)
          RETURNING id",
     )
     .bind(user.tenant_id)
@@ -180,6 +187,8 @@ pub async fn create(
     .bind(&criticality)
     .bind(priority)
     .bind(max_tokens)
+    .bind(&job_context)
+    .bind(&secret_refs)
     .fetch_one(&mut *tx)
     .await?;
 

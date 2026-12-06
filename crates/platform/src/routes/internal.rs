@@ -651,8 +651,26 @@ pub async fn complete(
                         .bind(fields)
                         .execute(&mut *tx)
                         .await?;
+                        let _ = crate::email::enqueue(
+                            &mut tx,
+                            tenant_id,
+                            "context_request",
+                            Some(id),
+                            scan_id,
+                            format!("context_request:{id}:{job_id}"),
+                        )
+                        .await;
                     }
                 }
+                let _ = crate::email::enqueue(
+                    &mut tx,
+                    tenant_id,
+                    "new_finding",
+                    Some(id),
+                    scan_id,
+                    format!("new_finding:{id}:{job_id}"),
+                )
+                .await;
                 first_finding.get_or_insert(id);
             }
         }
@@ -806,6 +824,15 @@ pub async fn complete(
                         .bind(validation)
                         .execute(&mut *tx)
                         .await?;
+                    let _ = crate::email::enqueue(
+                        &mut tx,
+                        tenant_id,
+                        "pending_approval",
+                        Some(finding_id),
+                        None,
+                        format!("pending_approval:{finding_id}:{job_id}"),
+                    )
+                    .await;
                 }
             }
         }
@@ -901,6 +928,19 @@ pub async fn fail(
             .bind(scan_id)
             .execute(&mut *tx)
             .await?;
+        let tenant_id: Uuid = sqlx::query_scalar("SELECT tenant_id FROM jobs WHERE id=$1")
+            .bind(job_id)
+            .fetch_one(&mut *tx)
+            .await?;
+        let _ = crate::email::enqueue(
+            &mut tx,
+            tenant_id,
+            "scan_failed",
+            None,
+            Some(scan_id),
+            format!("scan_failed:{scan_id}:{job_id}"),
+        )
+        .await;
     }
     purge_context_secrets(&mut tx, job_id).await?;
     tx.commit().await?;
@@ -1023,6 +1063,15 @@ pub async fn context_request(
     .bind(&fields)
     .fetch_one(&mut *tx)
     .await?;
+    let _ = crate::email::enqueue(
+        &mut tx,
+        tenant_id,
+        "context_request",
+        Some(finding_id),
+        None,
+        format!("context_request:{request_id}:{job_id}"),
+    )
+    .await;
     sqlx::query("UPDATE jobs SET state='WAITING_CONTEXT' WHERE id=$1")
         .bind(job_id)
         .execute(&mut *tx)
@@ -1098,32 +1147,81 @@ pub async fn resolve_secret(
     .bind(body.epoch)
     .fetch_optional(&state.db)
     .await?;
+    use sqlx::Row;
+    if let Some(row) = row {
+        let value = crate::crypto::decrypt(
+            &state.config.context_key,
+            &row.get::<Vec<u8>, _>("nonce"),
+            &row.get::<Vec<u8>, _>("ciphertext"),
+        )
+        .map_err(|err| {
+            tracing::error!(error = %err, "decrypt context secret");
+            ApiError::internal()
+        })?;
+        let field_key: String = row.get("field_key");
+        let finding_id: Uuid = row.get("finding_id");
+        let tenant_id: Uuid = row.get("tenant_id");
+        sqlx::query("UPDATE finding_context_secrets SET used_at=now() WHERE id=$1")
+            .bind(secret_id)
+            .execute(&state.db)
+            .await?;
+        sqlx::query(
+            "INSERT INTO audit_log (tenant_id, action, resource_type, resource_id, detail)
+             VALUES ($1,'finding.context_secret_resolved','finding',$2,$3)",
+        )
+        .bind(tenant_id)
+        .bind(finding_id.to_string())
+        .bind(json!({
+            "field_key": field_key,
+            "lease_id": lease_id,
+            "target_host": body.target_host,
+        }))
+        .execute(&state.db)
+        .await?;
+        return Ok(Json(ResolvedSecret {
+            value,
+            kind: "raw".into(),
+            header: None,
+        }));
+    }
+
+    // Fall back to a service-level password. Service secrets are reusable and
+    // are not deleted after the investigation.
+    let row = sqlx::query(
+        "SELECT ss.nonce, ss.ciphertext, ss.field_key, ss.service_id, ss.tenant_id
+         FROM service_secrets ss
+         JOIN jobs j ON j.service_id = ss.service_id
+         JOIN leases l ON l.job_id = j.id
+         WHERE ss.id=$1 AND l.id=$2 AND l.runner_id=$3 AND l.epoch=$4
+           AND l.released_at IS NULL",
+    )
+    .bind(secret_id)
+    .bind(lease_id)
+    .bind(runner_id)
+    .bind(body.epoch)
+    .fetch_optional(&state.db)
+    .await?;
     let Some(row) = row else {
         return Err(ApiError::not_found());
     };
-    use sqlx::Row;
     let value = crate::crypto::decrypt(
         &state.config.context_key,
         &row.get::<Vec<u8>, _>("nonce"),
         &row.get::<Vec<u8>, _>("ciphertext"),
     )
     .map_err(|err| {
-        tracing::error!(error = %err, "decrypt context secret");
+        tracing::error!(error = %err, "decrypt service secret");
         ApiError::internal()
     })?;
     let field_key: String = row.get("field_key");
-    let finding_id: Uuid = row.get("finding_id");
+    let service_id: Uuid = row.get("service_id");
     let tenant_id: Uuid = row.get("tenant_id");
-    sqlx::query("UPDATE finding_context_secrets SET used_at=now() WHERE id=$1")
-        .bind(secret_id)
-        .execute(&state.db)
-        .await?;
     sqlx::query(
         "INSERT INTO audit_log (tenant_id, action, resource_type, resource_id, detail)
-         VALUES ($1,'finding.context_secret_resolved','finding',$2,$3)",
+         VALUES ($1,'service.secret_resolved','service',$2,$3)",
     )
     .bind(tenant_id)
-    .bind(finding_id.to_string())
+    .bind(service_id.to_string())
     .bind(json!({
         "field_key": field_key,
         "lease_id": lease_id,

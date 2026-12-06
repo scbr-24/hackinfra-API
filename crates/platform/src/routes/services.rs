@@ -260,3 +260,229 @@ pub async fn delete(
     tx.commit().await?;
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
+
+#[derive(Deserialize)]
+pub struct ServiceContextBody {
+    #[serde(default)]
+    pub login_url: Option<String>,
+    #[serde(default)]
+    pub username: Option<String>,
+    #[serde(default)]
+    pub notes: Option<String>,
+    #[serde(default)]
+    pub password: Option<serde_json::Value>,
+}
+
+async fn service_host(state: &AppState, service_id: Uuid, tenant_id: Uuid) -> ApiResult<String> {
+    sqlx::query_scalar(
+        "SELECT host FROM services WHERE id=$1 AND tenant_id=$2 AND deleted_at IS NULL",
+    )
+    .bind(service_id)
+    .bind(tenant_id)
+    .fetch_optional(&state.db)
+    .await?
+    .ok_or_else(ApiError::not_found)
+}
+
+pub async fn get_context(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Json<serde_json::Value>> {
+    service_host(&state, id, user.tenant_id).await?;
+    let row = sqlx::query(
+        "SELECT sa.login_url, sa.username, sa.notes, sa.updated_at,
+                EXISTS (SELECT 1 FROM service_secrets ss
+                        WHERE ss.service_id=sa.service_id AND ss.field_key='password') AS has_password
+         FROM service_access sa WHERE sa.service_id=$1 AND sa.tenant_id=$2",
+    )
+    .bind(id)
+    .bind(user.tenant_id)
+    .fetch_optional(&state.db)
+    .await?;
+    use sqlx::Row;
+    Ok(Json(match row {
+        Some(row) => json!({
+            "login_url": row.get::<Option<String>, _>("login_url"),
+            "username": row.get::<Option<String>, _>("username"),
+            "notes": row.get::<Option<String>, _>("notes"),
+            "has_password": row.get::<bool, _>("has_password"),
+            "updated_at": row.get::<Option<DateTime<Utc>>, _>("updated_at"),
+        }),
+        None => json!({
+            "login_url": null, "username": null, "notes": null,
+            "has_password": false, "updated_at": null,
+        }),
+    }))
+}
+
+pub async fn put_context(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path(id): Path<Uuid>,
+    Json(body): Json<ServiceContextBody>,
+) -> ApiResult<Json<serde_json::Value>> {
+    user.require_manager()?;
+    let host = service_host(&state, id, user.tenant_id).await?;
+    let mut tx = state.db.begin().await?;
+    let existing = sqlx::query(
+        "SELECT sa.login_url, sa.username, sa.notes,
+                ss.id AS secret_id
+         FROM service_access sa
+         LEFT JOIN service_secrets ss
+           ON ss.service_id=sa.service_id AND ss.field_key='password'
+         WHERE sa.service_id=$1 AND sa.tenant_id=$2",
+    )
+    .bind(id)
+    .bind(user.tenant_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    use sqlx::Row;
+    let (old_url, old_user, old_notes, old_secret) = existing
+        .map(|row| {
+            (
+                row.get::<Option<String>, _>("login_url"),
+                row.get::<Option<String>, _>("username"),
+                row.get::<Option<String>, _>("notes"),
+                row.get::<Option<Uuid>, _>("secret_id"),
+            )
+        })
+        .unwrap_or((None, None, None, None));
+    let login_url = body.login_url.or(old_url);
+    let username = body.username.or(old_user);
+    let notes = body.notes.or(old_notes);
+    let mut invalid = serde_json::Map::new();
+    if let Some(url) = login_url
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+    {
+        match url::Url::parse(url) {
+            Ok(parsed) if matches!(parsed.scheme(), "http" | "https") => {
+                let target_host = parsed.host_str().unwrap_or("");
+                let service_host = host.split(':').next().unwrap_or(&host);
+                if !target_host.eq_ignore_ascii_case(service_host) {
+                    invalid.insert(
+                        "login_url".into(),
+                        json!("debe pertenecer al host del servicio"),
+                    );
+                }
+            }
+            _ => {
+                invalid.insert("login_url".into(), json!("debe ser http(s)"));
+            }
+        }
+    }
+    if let Some(notes) = notes.as_deref() {
+        if notes.chars().count() > 2000 {
+            invalid.insert("notes".into(), json!("maximo 2000 caracteres"));
+        }
+    }
+    let has_password = match &body.password {
+        None => old_secret.is_some(),
+        Some(serde_json::Value::Null) => false,
+        Some(serde_json::Value::String(value)) => !value.is_empty(),
+        Some(_) => {
+            invalid.insert("password".into(), json!("debe ser string o null"));
+            false
+        }
+    };
+    if has_password && username.as_deref().unwrap_or("").trim().is_empty() {
+        invalid.insert("username".into(), json!("requerido con password"));
+    }
+    if !invalid.is_empty() {
+        return Err(ApiError::validation(serde_json::Value::Object(invalid)));
+    }
+
+    match &body.password {
+        Some(serde_json::Value::Null) => {
+            sqlx::query("DELETE FROM service_secrets WHERE service_id=$1 AND tenant_id=$2")
+                .bind(id)
+                .bind(user.tenant_id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        Some(serde_json::Value::String(value)) if !value.is_empty() => {
+            let (nonce, ciphertext) = crate::crypto::encrypt(&state.config.context_key, value)
+                .map_err(|err| {
+                    tracing::error!(error = %err, "encrypt service password");
+                    ApiError::internal()
+                })?;
+            sqlx::query(
+                "INSERT INTO service_secrets (tenant_id, service_id, field_key, nonce, ciphertext)
+                 VALUES ($1,$2,'password',$3,$4)
+                 ON CONFLICT (service_id, field_key) DO UPDATE
+                 SET nonce=$3, ciphertext=$4, created_at=now()",
+            )
+            .bind(user.tenant_id)
+            .bind(id)
+            .bind(&nonce)
+            .bind(&ciphertext)
+            .execute(&mut *tx)
+            .await?;
+        }
+        _ => {}
+    }
+    sqlx::query(
+        "INSERT INTO service_access (service_id, tenant_id, login_url, username, notes,
+                                     updated_by, updated_at)
+         VALUES ($1,$2,$3,$4,$5,$6,now())
+         ON CONFLICT (service_id) DO UPDATE
+         SET login_url=$3, username=$4, notes=$5, updated_by=$6, updated_at=now()",
+    )
+    .bind(id)
+    .bind(user.tenant_id)
+    .bind(&login_url)
+    .bind(&username)
+    .bind(&notes)
+    .bind(user.id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO audit_log (tenant_id, user_id, action, resource_type, resource_id, detail)
+         VALUES ($1,$2,'service.context_updated','service',$3,$4)",
+    )
+    .bind(user.tenant_id)
+    .bind(user.id)
+    .bind(id.to_string())
+    .bind(json!({
+        "login_url": login_url,
+        "username": username,
+        "has_password": has_password,
+        "notes_chars": notes.as_deref().map(|value| value.chars().count()).unwrap_or(0),
+    }))
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    get_context(State(state), user, Path(id)).await
+}
+
+pub async fn delete_context(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path(id): Path<Uuid>,
+) -> ApiResult<axum::http::StatusCode> {
+    user.require_manager()?;
+    service_host(&state, id, user.tenant_id).await?;
+    let mut tx = state.db.begin().await?;
+    sqlx::query("DELETE FROM service_secrets WHERE service_id=$1 AND tenant_id=$2")
+        .bind(id)
+        .bind(user.tenant_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM service_access WHERE service_id=$1 AND tenant_id=$2")
+        .bind(id)
+        .bind(user.tenant_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "INSERT INTO audit_log (tenant_id, user_id, action, resource_type, resource_id, detail)
+         VALUES ($1,$2,'service.context_deleted','service',$3,'{}')",
+    )
+    .bind(user.tenant_id)
+    .bind(user.id)
+    .bind(id.to_string())
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(axum::http::StatusCode::NO_CONTENT)
+}

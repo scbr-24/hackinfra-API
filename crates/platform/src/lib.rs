@@ -13,9 +13,11 @@ pub mod auth;
 pub mod bootstrap;
 pub mod config;
 pub mod crypto;
+pub mod email;
 pub mod error;
 pub mod reaper;
 pub mod routes;
+pub mod service_context;
 
 pub use config::Config;
 

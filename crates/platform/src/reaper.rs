@@ -38,6 +38,11 @@ async fn reap(state: &AppState) -> anyhow::Result<()> {
             .bind(lease_id)
             .execute(&mut *tx)
             .await?;
+        let scan_id: Option<uuid::Uuid> =
+            sqlx::query_scalar("SELECT scan_id FROM jobs WHERE id=$1")
+                .bind(job_id)
+                .fetch_one(&mut *tx)
+                .await?;
         sqlx::query(
             "UPDATE scans SET status='failed', completed_at=now()
              WHERE id IN (SELECT scan_id FROM jobs WHERE id=$1 AND scan_id IS NOT NULL)",
@@ -45,6 +50,22 @@ async fn reap(state: &AppState) -> anyhow::Result<()> {
         .bind(job_id)
         .execute(&mut *tx)
         .await?;
+        if let Some(scan_id) = scan_id {
+            let tenant_id: uuid::Uuid =
+                sqlx::query_scalar("SELECT tenant_id FROM jobs WHERE id=$1")
+                    .bind(job_id)
+                    .fetch_one(&mut *tx)
+                    .await?;
+            let _ = crate::email::enqueue(
+                &mut tx,
+                tenant_id,
+                "scan_failed",
+                None,
+                Some(scan_id),
+                format!("scan_failed:{scan_id}:{job_id}"),
+            )
+            .await;
+        }
         sqlx::query("UPDATE microvms SET ended_at=now() WHERE lease_id=$1")
             .bind(lease_id)
             .execute(&mut *tx)

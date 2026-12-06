@@ -15,6 +15,10 @@ pub struct Config {
     pub runner_token: String,
     /// AES-256 key for finding context secrets.
     pub context_key: [u8; 32],
+    pub email_provider: String,
+    pub email_from: Option<String>,
+    pub resend_api_key: Option<String>,
+    pub app_url: String,
     pub demo: Option<DemoBootstrap>,
 }
 
@@ -74,6 +78,17 @@ impl Config {
                 .unwrap_or_else(|_| std::path::PathBuf::from(".artifacts/evidence")),
             runner_token,
             context_key,
+            email_provider: env::var("EMAIL_PROVIDER").unwrap_or_else(|_| "log".into()),
+            email_from: env::var("EMAIL_FROM")
+                .ok()
+                .filter(|value| !value.is_empty()),
+            resend_api_key: env::var("RESEND_API_KEY")
+                .ok()
+                .filter(|value| !value.is_empty()),
+            app_url: env::var("APP_URL")
+                .unwrap_or_else(|_| "http://localhost:3000".into())
+                .trim_end_matches('/')
+                .to_owned(),
             demo,
         })
     }

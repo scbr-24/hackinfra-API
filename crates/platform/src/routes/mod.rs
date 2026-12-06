@@ -13,6 +13,7 @@ pub mod findings;
 pub mod internal;
 pub mod scans;
 pub mod services;
+pub mod settings;
 
 pub fn router(state: AppState) -> Router {
     let api_v1 = Router::new()
@@ -20,12 +21,22 @@ pub fn router(state: AppState) -> Router {
         .route("/auth/logout", post(auth::logout))
         .route("/me", get(auth::me))
         .route("/org", get(auth::org))
+        .route(
+            "/settings/notifications",
+            get(settings::get_notifications).put(settings::put_notifications),
+        )
         .route("/services", get(services::list).post(services::create))
         .route(
             "/services/{id}",
             get(services::get).delete(services::delete),
         )
         .route("/services/{id}/verify", post(services::verify))
+        .route(
+            "/services/{id}/context",
+            get(services::get_context)
+                .put(services::put_context)
+                .delete(services::delete_context),
+        )
         .route(
             "/services/{id}/scans",
             get(scans::by_service).post(scans::create),

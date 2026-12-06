@@ -196,11 +196,18 @@ pub async fn investigate(
         "medium" => 3,
         _ => 4,
     };
+    let loaded = crate::service_context::load(&mut tx, service_id, user.tenant_id).await?;
+    let (service_access, password_ref) = match loaded {
+        Some((access, id)) => (Some(access), id),
+        None => (None, None),
+    };
+    let job_context = service_access.map(|access| json!({ "service_access": access }));
+    let secret_refs: Vec<Uuid> = password_ref.into_iter().collect();
     let job_id: Uuid = sqlx::query_scalar(
         "INSERT INTO jobs
          (tenant_id, kind, state, service_id, finding_id, criticality, priority, max_tokens,
-          deadline_seconds)
-         VALUES ($1,'investigation','QUEUED',$2,$3,$4,$5,$6,7200)
+          deadline_seconds, context, secret_refs)
+         VALUES ($1,'investigation','QUEUED',$2,$3,$4,$5,$6,7200,$7,$8)
          RETURNING id",
     )
     .bind(user.tenant_id)
@@ -209,6 +216,8 @@ pub async fn investigate(
     .bind(&criticality)
     .bind(priority)
     .bind(budget)
+    .bind(&job_context)
+    .bind(&secret_refs)
     .fetch_one(&mut *tx)
     .await?;
     sqlx::query(
@@ -491,12 +500,18 @@ pub async fn submit_context(
         .iter()
         .map(|(key, id)| (key.clone(), json!(id.to_string())))
         .collect();
+    let loaded = crate::service_context::load(&mut tx, service_id, user.tenant_id).await?;
+    let (service_access, service_password) = match loaded {
+        Some((access, id)) => (Some(access), id),
+        None => (None, None),
+    };
     let context = json!({
         "request_id": body.request_id,
         "message": request.get::<String, _>("message"),
         "values": text_values.clone(),
         "note": if note.is_empty() { None } else { Some(note.clone()) },
         "secret_refs": secret_map,
+        "service_access": service_access,
     });
     let job_id: Uuid = sqlx::query_scalar(
         "INSERT INTO jobs
@@ -512,7 +527,13 @@ pub async fn submit_context(
     .bind(priority)
     .bind(budget)
     .bind(&context)
-    .bind(secret_refs.iter().map(|(_, id)| *id).collect::<Vec<_>>())
+    .bind(
+        secret_refs
+            .iter()
+            .map(|(_, id)| *id)
+            .chain(service_password)
+            .collect::<Vec<_>>(),
+    )
     .fetch_one(&mut *tx)
     .await?;
     sqlx::query(
