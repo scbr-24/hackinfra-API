@@ -21,9 +21,15 @@ pub fn router(state: AppState) -> Router {
         .route("/me", get(auth::me))
         .route("/org", get(auth::org))
         .route("/services", get(services::list).post(services::create))
-        .route("/services/{id}", get(services::get).delete(services::delete))
+        .route(
+            "/services/{id}",
+            get(services::get).delete(services::delete),
+        )
         .route("/services/{id}/verify", post(services::verify))
-        .route("/services/{id}/scans", get(scans::by_service).post(scans::create))
+        .route(
+            "/services/{id}/scans",
+            get(scans::by_service).post(scans::create),
+        )
         .route("/scans", get(scans::list))
         .route("/scans/{id}", get(scans::get))
         .route("/jobs/{id}", get(scans::job))
@@ -190,9 +196,7 @@ async fn providers(
     Ok(Json(json!({ "providers": [] })))
 }
 
-async fn capabilities(
-    _user: crate::auth::CurrentUser,
-) -> crate::error::ApiResult<Json<Value>> {
+async fn capabilities(_user: crate::auth::CurrentUser) -> crate::error::ApiResult<Json<Value>> {
     Ok(Json(json!({
         "pause": true,
         "scan": true,

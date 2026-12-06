@@ -4,7 +4,10 @@ use std::sync::Arc;
 
 use axum::Router;
 use sqlx::PgPool;
-use tower_http::{cors::{Any, CorsLayer}, trace::TraceLayer};
+use tower_http::{
+    cors::{Any, CorsLayer},
+    trace::TraceLayer,
+};
 
 pub mod auth;
 pub mod bootstrap;

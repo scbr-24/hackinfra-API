@@ -96,14 +96,23 @@ pub async fn create(
         return Err(ApiError::validation(json!({ "host": "host invalido" })));
     }
     if body.ports.is_empty() || body.ports.iter().any(|port| *port < 1 || *port > 65535) {
-        return Err(ApiError::validation(json!({ "ports": "puertos invalidos" })));
+        return Err(ApiError::validation(
+            json!({ "ports": "puertos invalidos" }),
+        ));
     }
-    if !matches!(body.criticality.as_str(), "critical" | "high" | "medium" | "low") {
-        return Err(ApiError::validation(json!({ "criticality": "criticidad invalida" })));
+    if !matches!(
+        body.criticality.as_str(),
+        "critical" | "high" | "medium" | "low"
+    ) {
+        return Err(ApiError::validation(
+            json!({ "criticality": "criticidad invalida" }),
+        ));
     }
     let verify_method = body.verify_method.as_deref().unwrap_or("dns");
     if !matches!(verify_method, "dns" | "file") {
-        return Err(ApiError::validation(json!({ "verify_method": "metodo invalido" })));
+        return Err(ApiError::validation(
+            json!({ "verify_method": "metodo invalido" }),
+        ));
     }
     let token = format!("hackinfra-verify={}", &crate::auth::new_token()[..24]);
     let row = sqlx::query(

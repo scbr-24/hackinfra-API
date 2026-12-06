@@ -260,7 +260,11 @@ async fn decide(
     .bind(&body.pr_url)
     .execute(&mut *tx)
     .await?;
-    let new_status = if action == "approve" { "approved" } else { "rejected" };
+    let new_status = if action == "approve" {
+        "approved"
+    } else {
+        "rejected"
+    };
     sqlx::query("UPDATE findings SET status = $2 WHERE id = $1")
         .bind(id)
         .bind(new_status)
@@ -344,7 +348,10 @@ pub async fn download(
         .await
         .map_err(|_| ApiError::not_found())?;
     let mut headers = HeaderMap::new();
-    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
     if let Ok(value) = HeaderValue::from_str(&sha) {
         headers.insert("x-evidence-sha256", value);
     }

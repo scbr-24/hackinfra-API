@@ -67,8 +67,7 @@ impl Config {
             evidence_root: std::env::var("HACKINFRA_EVIDENCE")
                 .map(std::path::PathBuf::from)
                 .unwrap_or_else(|_| std::path::PathBuf::from(".artifacts/evidence")),
-            runner_token: env::var("RUNNER_TOKEN")
-                .unwrap_or_else(|_| "dev-runner-token".into()),
+            runner_token: env::var("RUNNER_TOKEN").unwrap_or_else(|_| "dev-runner-token".into()),
             demo,
         })
     }

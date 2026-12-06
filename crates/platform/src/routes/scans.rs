@@ -40,12 +40,18 @@ pub async fn list(
     user: CurrentUser,
 ) -> ApiResult<Json<Vec<ScanView>>> {
     let rows = sqlx::query(
-        "SELECT s.id, j.id AS job_id, s.service_id, sv.host, sv.repo, s.trigger, s.status,
+        "SELECT s.id, j.id AS job_id, s.service_id, sv.host, sv.repo, s.trigger,
+                CASE
+                  WHEN j.id IS NULL THEN s.status
+                  WHEN j.state = 'COMPLETED' THEN 'completed'
+                  WHEN j.state IN ('FAILED','CANCELLED') THEN 'failed'
+                  ELSE 'running'
+                END AS status,
                 s.ref, s.tokens_used, s.findings_count, s.created_at
          FROM scans s
          JOIN services sv ON sv.id = s.service_id
          LEFT JOIN LATERAL (
-             SELECT id FROM jobs WHERE scan_id = s.id ORDER BY created_at DESC LIMIT 1
+             SELECT id, state FROM jobs WHERE scan_id = s.id ORDER BY created_at DESC LIMIT 1
          ) j ON TRUE
          WHERE s.tenant_id = $1
          ORDER BY s.created_at DESC",
@@ -62,12 +68,18 @@ pub async fn get(
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<ScanView>> {
     let row = sqlx::query(
-        "SELECT s.id, j.id AS job_id, s.service_id, sv.host, sv.repo, s.trigger, s.status,
+        "SELECT s.id, j.id AS job_id, s.service_id, sv.host, sv.repo, s.trigger,
+                CASE
+                  WHEN j.id IS NULL THEN s.status
+                  WHEN j.state = 'COMPLETED' THEN 'completed'
+                  WHEN j.state IN ('FAILED','CANCELLED') THEN 'failed'
+                  ELSE 'running'
+                END AS status,
                 s.ref, s.tokens_used, s.findings_count, s.created_at
          FROM scans s
          JOIN services sv ON sv.id = s.service_id
          LEFT JOIN LATERAL (
-             SELECT id FROM jobs WHERE scan_id = s.id ORDER BY created_at DESC LIMIT 1
+             SELECT id, state FROM jobs WHERE scan_id = s.id ORDER BY created_at DESC LIMIT 1
          ) j ON TRUE
          WHERE s.id = $1 AND s.tenant_id = $2",
     )
@@ -90,7 +102,11 @@ pub async fn create(
         "initial" | "inicial" => "initial",
         "change" | "cambio" => "change",
         "manual" => "manual",
-        _ => return Err(ApiError::validation(json!({ "trigger": "trigger invalido" }))),
+        _ => {
+            return Err(ApiError::validation(
+                json!({ "trigger": "trigger invalido" }),
+            ))
+        }
     };
 
     let mut tx = state.db.begin().await?;
@@ -110,12 +126,11 @@ pub async fn create(
     let repo: Option<String> = service.get("repo");
     let criticality: String = service.get("criticality");
 
-    let verified: Option<DateTime<Utc>> = sqlx::query_scalar(
-        "SELECT verified_at FROM services WHERE id = $1",
-    )
-    .bind(service_id)
-    .fetch_one(&mut *tx)
-    .await?;
+    let verified: Option<DateTime<Utc>> =
+        sqlx::query_scalar("SELECT verified_at FROM services WHERE id = $1")
+            .bind(service_id)
+            .fetch_one(&mut *tx)
+            .await?;
     if verified.is_none() {
         return Err(ApiError::new(
             axum::http::StatusCode::CONFLICT,
@@ -220,12 +235,18 @@ pub async fn by_service(
     Path(service_id): Path<Uuid>,
 ) -> ApiResult<Json<Vec<ScanView>>> {
     let rows = sqlx::query(
-        "SELECT s.id, j.id AS job_id, s.service_id, sv.host, sv.repo, s.trigger, s.status,
+        "SELECT s.id, j.id AS job_id, s.service_id, sv.host, sv.repo, s.trigger,
+                CASE
+                  WHEN j.id IS NULL THEN s.status
+                  WHEN j.state = 'COMPLETED' THEN 'completed'
+                  WHEN j.state IN ('FAILED','CANCELLED') THEN 'failed'
+                  ELSE 'running'
+                END AS status,
                 s.ref, s.tokens_used, s.findings_count, s.created_at
          FROM scans s
          JOIN services sv ON sv.id = s.service_id
          LEFT JOIN LATERAL (
-             SELECT id FROM jobs WHERE scan_id = s.id ORDER BY created_at DESC LIMIT 1
+             SELECT id, state FROM jobs WHERE scan_id = s.id ORDER BY created_at DESC LIMIT 1
          ) j ON TRUE
          WHERE s.service_id = $1 AND s.tenant_id = $2
          ORDER BY s.created_at DESC",

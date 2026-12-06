@@ -34,10 +34,15 @@ async fn reap(state: &AppState) -> anyhow::Result<()> {
         .bind(job_id)
         .execute(&mut *tx)
         .await?;
+        sqlx::query("UPDATE leases SET released_at=now(), release_reason='expired' WHERE id=$1")
+            .bind(lease_id)
+            .execute(&mut *tx)
+            .await?;
         sqlx::query(
-            "UPDATE leases SET released_at=now(), release_reason='expired' WHERE id=$1",
+            "UPDATE scans SET status='failed', completed_at=now()
+             WHERE id IN (SELECT scan_id FROM jobs WHERE id=$1 AND scan_id IS NOT NULL)",
         )
-        .bind(lease_id)
+        .bind(job_id)
         .execute(&mut *tx)
         .await?;
         sqlx::query("UPDATE microvms SET ended_at=now() WHERE lease_id=$1")

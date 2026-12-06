@@ -215,18 +215,22 @@ pub async fn lease(
     let target_port = ports.first().copied().unwrap_or(443);
     let target_ip = tokio::net::lookup_host((host.as_str(), target_port as u16))
         .await
-        .map_err(|err| ApiError::new(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "target_unresolved",
-            format!("no se pudo resolver {host}: {err}"),
-        ))?
+        .map_err(|err| {
+            ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "target_unresolved",
+                format!("no se pudo resolver {host}: {err}"),
+            )
+        })?
         .find(|addr| addr.is_ipv4())
         .map(|addr| addr.ip().to_string())
-        .ok_or_else(|| ApiError::new(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "target_unresolved",
-            format!("{host} no tiene IPv4"),
-        ))?;
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "target_unresolved",
+                format!("{host} no tiene IPv4"),
+            )
+        })?;
     let scan = if let Some(scan_id) = scan_id {
         sqlx::query("SELECT trigger, ref FROM scans WHERE id = $1")
             .bind(scan_id)
@@ -371,7 +375,11 @@ pub async fn state(
     .fetch_optional(&state.db)
     .await?;
     let Some(job_id) = job_id else {
-        return Err(ApiError::new(StatusCode::CONFLICT, "lease_invalid", "Lease vencido o ajeno"));
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "lease_invalid",
+            "Lease vencido o ajeno",
+        ));
     };
     let state_value = match body.state.as_str() {
         "RUNNING" => "RUNNING",
@@ -386,7 +394,11 @@ pub async fn state(
         .await?;
     sqlx::query("UPDATE microvms SET stage = $2, updated_at = now() WHERE lease_id = $1")
         .bind(lease_id)
-        .bind(if state_value == "COLLECTING" { "validating" } else { "exploiting" })
+        .bind(if state_value == "COLLECTING" {
+            "validating"
+        } else {
+            "exploiting"
+        })
         .execute(&state.db)
         .await?;
     sqlx::query(
@@ -619,7 +631,13 @@ pub async fn complete(
                  WHERE id=$1",
             )
             .bind(scan_id)
-            .bind(body.result.get("findings").and_then(Value::as_array).map(|v| v.len() as i32).unwrap_or(0))
+            .bind(
+                body.result
+                    .get("findings")
+                    .and_then(Value::as_array)
+                    .map(|v| v.len() as i32)
+                    .unwrap_or(0),
+            )
             .execute(&mut *tx)
             .await?;
         }
@@ -637,7 +655,13 @@ pub async fn complete(
         .bind(job_id)
         .bind(first_finding)
         .bind(&file.name)
-        .bind(if file.name == "manifest.json" { "manifest" } else if file.kind == "control" { "control" } else { "artifact" })
+        .bind(if file.name == "manifest.json" {
+            "manifest"
+        } else if file.kind == "control" {
+            "control"
+        } else {
+            "artifact"
+        })
         .bind(key)
         .bind(file.bytes as i64)
         .bind(&file.sha256)
@@ -653,7 +677,8 @@ pub async fn complete(
                 let key = format!("{tenant_id}/{job_id}/{}", diff_file.name);
                 let path = state.config.evidence_root.join(&key);
                 if let Ok(diff) = tokio::fs::read_to_string(&path).await {
-                    let diff_sha = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(diff.as_bytes()));
+                    let diff_sha =
+                        hex::encode(<sha2::Sha256 as sha2::Digest>::digest(diff.as_bytes()));
                     let validation = report
                         .get("patch_validation")
                         .and_then(|v| v.get("status"))
@@ -669,7 +694,13 @@ pub async fn complete(
                     .bind(tenant_id)
                     .bind(finding_id)
                     .bind(job_id)
-                    .bind(report.get("affected_files").and_then(Value::as_array).and_then(|v| v.first()).and_then(Value::as_str))
+                    .bind(
+                        report
+                            .get("affected_files")
+                            .and_then(Value::as_array)
+                            .and_then(|v| v.first())
+                            .and_then(Value::as_str),
+                    )
                     .bind(diff)
                     .bind(diff_sha)
                     .bind(report.get("fix_note").and_then(Value::as_str))
@@ -750,13 +781,11 @@ pub async fn fail(
     .bind(&body.error)
     .execute(&mut *tx)
     .await?;
-    sqlx::query(
-        "UPDATE leases SET released_at=now(), release_reason=$2 WHERE id=$1",
-    )
-    .bind(lease_id)
-    .bind(if cancelled { "cancelled" } else { "failed" })
-    .execute(&mut *tx)
-    .await?;
+    sqlx::query("UPDATE leases SET released_at=now(), release_reason=$2 WHERE id=$1")
+        .bind(lease_id)
+        .bind(if cancelled { "cancelled" } else { "failed" })
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("UPDATE microvms SET ended_at=now() WHERE lease_id=$1")
         .bind(lease_id)
         .execute(&mut *tx)
@@ -769,12 +798,11 @@ pub async fn fail(
     .bind(json!({ "error": body.error }))
     .execute(&mut *tx)
     .await?;
-    if let Some(scan_id) = sqlx::query_scalar::<_, Option<Uuid>>(
-        "SELECT scan_id FROM jobs WHERE id=$1",
-    )
-    .bind(job_id)
-    .fetch_one(&mut *tx)
-    .await?
+    if let Some(scan_id) =
+        sqlx::query_scalar::<_, Option<Uuid>>("SELECT scan_id FROM jobs WHERE id=$1")
+            .bind(job_id)
+            .fetch_one(&mut *tx)
+            .await?
     {
         sqlx::query("UPDATE scans SET status='failed', completed_at=now() WHERE id=$1")
             .bind(scan_id)
@@ -796,7 +824,13 @@ async fn lease_job(state: &AppState, lease_id: Uuid, runner_id: Uuid) -> ApiResu
     .await?;
     use sqlx::Row;
     row.map(|row| (row.get("id"), row.get("tenant_id")))
-        .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "lease_invalid", "Lease vencido o ajeno"))
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::CONFLICT,
+                "lease_invalid",
+                "Lease vencido o ajeno",
+            )
+        })
 }
 
 fn runner_token(headers: &HeaderMap) -> ApiResult<String> {
