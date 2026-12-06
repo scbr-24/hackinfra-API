@@ -1,34 +1,16 @@
-.PHONY: artifacts rootfs build run test-m1 test-m2 test-m3 test-m4 test-m5 test-demo clean
-
-artifacts:
-	./scripts/fetch-artifacts.sh
-
-rootfs:
-	./scripts/build-rootfs.sh
+.PHONY: build test run fmt clean
 
 build:
-	cargo build --release
+	cargo build --release -p platform
 
-run: artifacts rootfs
-	./scripts/spike.sh
+test:
+	cargo test -p platform
 
-test-m1: artifacts rootfs
-	./scripts/m1-test.sh
+run:
+	cargo run -p platform
 
-test-m2: artifacts rootfs
-	./scripts/m2-test.sh
-
-test-m3: artifacts rootfs
-	./scripts/m3-test.sh
-
-test-m4: artifacts rootfs
-	./scripts/m4-test.sh
-
-test-m5: artifacts rootfs
-	./scripts/m5-test.sh
-
-test-demo: artifacts rootfs
-	./scripts/demo-test.sh
+fmt:
+	cargo fmt --all
 
 clean:
-	rm -rf target .artifacts
+	rm -rf target

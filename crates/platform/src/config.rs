@@ -10,6 +10,9 @@ pub struct Config {
     /// Marca la cookie de sesion como `Secure` (true en Railway, false en local http).
     pub cookie_secure: bool,
     pub session_ttl_hours: i64,
+    pub public_base_url: String,
+    pub evidence_root: std::path::PathBuf,
+    pub runner_token: String,
     pub demo: Option<DemoBootstrap>,
 }
 
@@ -57,6 +60,15 @@ impl Config {
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(12),
+            public_base_url: env::var("PUBLIC_BASE_URL")
+                .unwrap_or_else(|_| "http://127.0.0.1:8080".into())
+                .trim_end_matches('/')
+                .to_owned(),
+            evidence_root: std::env::var("HACKINFRA_EVIDENCE")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|_| std::path::PathBuf::from(".artifacts/evidence")),
+            runner_token: env::var("RUNNER_TOKEN")
+                .unwrap_or_else(|_| "dev-runner-token".into()),
             demo,
         })
     }

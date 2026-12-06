@@ -1,7 +1,6 @@
 target
-.artifacts
 .git
-scale
-scripts
-guest
+db/*.png
 *.md
+scale
+docs

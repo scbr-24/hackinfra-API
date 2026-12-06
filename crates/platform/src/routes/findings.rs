@@ -1,0 +1,375 @@
+use axum::{
+    extract::{Path, State},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
+    response::{IntoResponse, Response},
+    Json,
+};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use uuid::Uuid;
+
+use crate::{
+    auth::CurrentUser,
+    error::{ApiError, ApiResult},
+    AppState,
+};
+
+#[derive(Serialize)]
+pub struct FindingView {
+    pub id: Uuid,
+    pub seq: i64,
+    pub service_id: Uuid,
+    pub host: String,
+    pub port: i32,
+    pub software: Option<String>,
+    pub title: String,
+    pub description: Option<String>,
+    pub severity: String,
+    pub status: String,
+    pub stage: Option<String>,
+    pub impact: Option<String>,
+    pub validation: Option<String>,
+    pub cve: Option<String>,
+    pub cwe: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Deserialize)]
+pub struct DecisionBody {
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub pr_url: Option<String>,
+}
+
+pub async fn list(
+    State(state): State<AppState>,
+    user: CurrentUser,
+) -> ApiResult<Json<Vec<FindingView>>> {
+    let rows = sqlx::query(
+        "SELECT id, seq, service_id, host, port, software, title, description, severity,
+                status, stage, impact, validation, NULL::text AS cve, corpus_id AS cwe,
+                created_at, updated_at
+         FROM findings WHERE tenant_id = $1 ORDER BY created_at DESC",
+    )
+    .bind(user.tenant_id)
+    .fetch_all(&state.db)
+    .await?;
+    Ok(Json(rows.into_iter().map(row_to_view).collect()))
+}
+
+pub async fn get(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let row = sqlx::query(
+        "SELECT id, seq, service_id, host, port, software, title, description, severity,
+                status, stage, impact, validation, NULL::text AS cve, corpus_id AS cwe,
+                created_at, updated_at
+         FROM findings WHERE id = $1 AND tenant_id = $2",
+    )
+    .bind(id)
+    .bind(user.tenant_id)
+    .fetch_optional(&state.db)
+    .await?
+    .ok_or_else(ApiError::not_found)?;
+    let view = row_to_view(row);
+
+    let patch = sqlx::query(
+        "SELECT file_path, diff, fix_note, validated, validation_detail
+         FROM patches WHERE finding_id = $1 ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(id)
+    .fetch_optional(&state.db)
+    .await?;
+    let patch_json = patch.map(|row| {
+        use sqlx::Row;
+        json!({
+            "file_path": row.get::<Option<String>, _>("file_path"),
+            "diff": row.get::<String, _>("diff"),
+            "fix_note": row.get::<Option<String>, _>("fix_note"),
+            "validated": row.get::<bool, _>("validated"),
+            "validation_detail": row.get::<Option<String>, _>("validation_detail"),
+        })
+    });
+
+    let decision = sqlx::query(
+        "SELECT action, reason, pr_url, created_at FROM decisions
+         WHERE finding_id = $1 ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(id)
+    .fetch_optional(&state.db)
+    .await?;
+    let decision_json = decision.map(|row| {
+        use sqlx::Row;
+        json!({
+            "action": row.get::<String, _>("action"),
+            "reason": row.get::<Option<String>, _>("reason"),
+            "pr_url": row.get::<Option<String>, _>("pr_url"),
+            "created_at": row.get::<DateTime<Utc>, _>("created_at"),
+        })
+    });
+
+    Ok(Json(json!({
+        "finding": view,
+        "patch": patch_json,
+        "decision": decision_json,
+    })))
+}
+
+pub async fn investigate(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path(id): Path<Uuid>,
+) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
+    user.require_manager()?;
+    let mut tx = state.db.begin().await?;
+    let row = sqlx::query(
+        "SELECT f.service_id, s.criticality, f.status FROM findings f
+         JOIN services s ON s.id = f.service_id
+         WHERE f.id = $1 AND f.tenant_id = $2 FOR UPDATE",
+    )
+    .bind(id)
+    .bind(user.tenant_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(ApiError::not_found)?;
+    use sqlx::Row;
+    let service_id: Uuid = row.get("service_id");
+    let criticality: String = row.get("criticality");
+    let status: String = row.get("status");
+    if status != "investigating" {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "invalid_finding_status",
+            "El finding no esta abierto para investigacion",
+        ));
+    }
+    let budget: i64 = sqlx::query_scalar(&format!(
+        "SELECT budget_{} FROM tenant_settings WHERE tenant_id = $1",
+        criticality
+    ))
+    .bind(user.tenant_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .unwrap_or(25_000);
+    let priority: i16 = match criticality.as_str() {
+        "critical" => 1,
+        "high" => 2,
+        "medium" => 3,
+        _ => 4,
+    };
+    let job_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO jobs
+         (tenant_id, kind, state, service_id, finding_id, criticality, priority, max_tokens,
+          deadline_seconds)
+         VALUES ($1,'investigation','QUEUED',$2,$3,$4,$5,$6,7200)
+         RETURNING id",
+    )
+    .bind(user.tenant_id)
+    .bind(service_id)
+    .bind(id)
+    .bind(&criticality)
+    .bind(priority)
+    .bind(budget)
+    .fetch_one(&mut *tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO job_events (job_id, to_state, actor, detail)
+         VALUES ($1,'QUEUED','platform',$2)",
+    )
+    .bind(job_id)
+    .bind(json!({ "finding_id": id }))
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("UPDATE findings SET status = 'investigating', stage = 'exploiting' WHERE id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({ "job_id": job_id, "status": "QUEUED" })),
+    ))
+}
+
+pub async fn approve(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path(id): Path<Uuid>,
+    Json(body): Json<DecisionBody>,
+) -> ApiResult<Json<serde_json::Value>> {
+    decide(state, user, id, "approve", body).await
+}
+
+pub async fn reject(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path(id): Path<Uuid>,
+    Json(body): Json<DecisionBody>,
+) -> ApiResult<Json<serde_json::Value>> {
+    decide(state, user, id, "reject", body).await
+}
+
+async fn decide(
+    state: AppState,
+    user: CurrentUser,
+    id: Uuid,
+    action: &'static str,
+    body: DecisionBody,
+) -> ApiResult<Json<serde_json::Value>> {
+    user.require_approver()?;
+    if action == "reject" && body.reason.as_deref().unwrap_or("").trim().is_empty() {
+        return Err(ApiError::validation(json!({ "reason": "requerido" })));
+    }
+    let mut tx = state.db.begin().await?;
+    let status: String = sqlx::query_scalar(
+        "SELECT status FROM findings WHERE id = $1 AND tenant_id = $2 FOR UPDATE",
+    )
+    .bind(id)
+    .bind(user.tenant_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(ApiError::not_found)?;
+    if status != "pending_approval" {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "invalid_finding_status",
+            "El finding no esta pendiente de aprobacion",
+        ));
+    }
+    let patch_id: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM patches WHERE finding_id = $1 ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO decisions (tenant_id, finding_id, patch_id, user_id, action, reason, pr_url)
+         VALUES ($1,$2,$3,$4,$5,$6,$7)",
+    )
+    .bind(user.tenant_id)
+    .bind(id)
+    .bind(patch_id)
+    .bind(user.id)
+    .bind(action)
+    .bind(&body.reason)
+    .bind(&body.pr_url)
+    .execute(&mut *tx)
+    .await?;
+    let new_status = if action == "approve" { "approved" } else { "rejected" };
+    sqlx::query("UPDATE findings SET status = $2 WHERE id = $1")
+        .bind(id)
+        .bind(new_status)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "INSERT INTO audit_log (tenant_id, user_id, action, resource_type, resource_id, detail)
+         VALUES ($1,$2,$3,'finding',$4,$5)",
+    )
+    .bind(user.tenant_id)
+    .bind(user.id)
+    .bind(format!("finding.{action}"))
+    .bind(id.to_string())
+    .bind(json!({ "reason": body.reason, "pr_url": body.pr_url }))
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(Json(json!({
+        "status": new_status,
+        "pr_mode": "manual",
+        "message": if action == "approve" {
+            "Aprobado. Abre el PR manualmente con el diff."
+        } else {
+            "Rechazado."
+        }
+    })))
+}
+
+pub async fn artifacts(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Json<Vec<serde_json::Value>>> {
+    let rows = sqlx::query(
+        "SELECT a.id, a.name, a.kind, a.bytes, a.sha256
+         FROM artifacts a JOIN findings f ON f.id = a.finding_id
+         WHERE f.id = $1 AND f.tenant_id = $2 ORDER BY a.created_at DESC",
+    )
+    .bind(id)
+    .bind(user.tenant_id)
+    .fetch_all(&state.db)
+    .await?;
+    use sqlx::Row;
+    Ok(Json(
+        rows.into_iter()
+            .map(|row| {
+                let artifact_id: Uuid = row.get("id");
+                json!({
+                    "id": artifact_id,
+                    "name": row.get::<String, _>("name"),
+                    "kind": row.get::<String, _>("kind"),
+                    "bytes": row.get::<i64, _>("bytes"),
+                    "sha256": row.get::<String, _>("sha256"),
+                    "url": format!("/api/v1/artifacts/{artifact_id}"),
+                })
+            })
+            .collect(),
+    ))
+}
+
+pub async fn download(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Response> {
+    let row = sqlx::query(
+        "SELECT a.bucket_key, a.sha256 FROM artifacts a
+         JOIN findings f ON f.id = a.finding_id
+         WHERE a.id = $1 AND f.tenant_id = $2",
+    )
+    .bind(id)
+    .bind(user.tenant_id)
+    .fetch_optional(&state.db)
+    .await?
+    .ok_or_else(ApiError::not_found)?;
+    use sqlx::Row;
+    let key: String = row.get("bucket_key");
+    let sha: String = row.get("sha256");
+    let path = state.config.evidence_root.join(key.trim_start_matches('/'));
+    let bytes = tokio::fs::read(&path)
+        .await
+        .map_err(|_| ApiError::not_found())?;
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
+    if let Ok(value) = HeaderValue::from_str(&sha) {
+        headers.insert("x-evidence-sha256", value);
+    }
+    Ok((StatusCode::OK, headers, bytes).into_response())
+}
+
+fn row_to_view(row: sqlx::postgres::PgRow) -> FindingView {
+    use sqlx::Row;
+    FindingView {
+        id: row.get("id"),
+        seq: row.get("seq"),
+        service_id: row.get("service_id"),
+        host: row.get("host"),
+        port: row.get("port"),
+        software: row.get("software"),
+        title: row.get("title"),
+        description: row.get("description"),
+        severity: row.get("severity"),
+        status: row.get("status"),
+        stage: row.get("stage"),
+        impact: row.get("impact"),
+        validation: row.get("validation"),
+        cve: row.get("cve"),
+        cwe: row.get("cwe"),
+        created_at: row.get("created_at"),
+        updated_at: row.get("updated_at"),
+    }
+}
