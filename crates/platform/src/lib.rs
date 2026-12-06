@@ -16,6 +16,7 @@ pub mod crypto;
 pub mod email;
 pub mod error;
 pub mod github;
+pub mod integrations;
 pub mod reaper;
 pub mod routes;
 pub mod service_context;

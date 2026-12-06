@@ -355,7 +355,17 @@ async fn decide(
     let patch_id: Option<Uuid> = patch_row.as_ref().map(|row| row.get("id"));
     let mut pr_url = body.pr_url.clone();
     let mut pr_mode = "manual";
-    if action == "approve" && crate::github::configured(&state.config) {
+    let tenant_github_token = if action == "approve" {
+        crate::integrations::token_for(&state, user.tenant_id)
+            .await
+            .map_err(|err| {
+                tracing::error!(error = %err, "read tenant github token");
+                ApiError::internal()
+            })?
+    } else {
+        None
+    };
+    if let Some(github_token) = tenant_github_token {
         let provider: Option<String> = row.get("repo_provider");
         if provider.as_deref() == Some("github") {
             if let Some(repo) = row.get::<Option<String>, _>("repo") {
@@ -393,7 +403,9 @@ async fn decide(
                     validation: validation_detail.as_deref(),
                     patch: &patch,
                 };
-                match crate::github::create_pull_request(&state.config, request).await {
+                match crate::github::create_pull_request(&state.config, &github_token, request)
+                    .await
+                {
                     Ok(url) => {
                         pr_url = Some(url);
                         pr_mode = "auto";

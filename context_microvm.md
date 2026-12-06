@@ -771,6 +771,48 @@ GITHUB_API_URL        default https://api.github.com
 GITHUB_CLONE_BASE     default https://github.com (tests)
 ```
 
+## 12.c Token GitHub por organizacion
+
+`tenant_integrations` guarda el token GitHub cifrado con `context_key`.
+
+```text
+GET    /api/v1/integrations/github   cualquier rol
+PUT    /api/v1/integrations/github   admin
+DELETE /api/v1/integrations/github   admin
+```
+
+GET devuelve:
+
+```json
+{
+  "configured": true,
+  "source": "tenant",
+  "account": "atsum05",
+  "token_hint": "a1b2",
+  "expires_at": null,
+  "updated_at": "...",
+  "updated_by": "Administrador Acme",
+  "repos": [{"service_id":"uuid","repo":"owner/repo","access":true}]
+}
+```
+
+`source` puede ser `tenant`, `env` o `null`.
+El token nunca se devuelve ni se audita.
+
+PUT valida `GET /user` contra GitHub:
+
+- 401 -> `422 validation_failed` con `fields.token`.
+- GitHub inaccesible -> `502 github_unreachable`.
+- OK -> guarda cifrado y audita `integration.github_updated`.
+
+DELETE elimina el token de la organizacion y vuelve al de entorno.
+Audita `integration.github_removed`.
+
+`capabilities.apply_patch` y `hub` se calculan por organizacion:
+tenant token o `GITHUB_TOKEN`.
+
+`approve` usa el token de la organizacion; si no existe, usa el de entorno.
+
 ## 13. Cancelacion
 
 `POST /api/v1/microvms/{job_id}/stop`:

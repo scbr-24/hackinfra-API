@@ -40,12 +40,9 @@ pub fn configured(config: &Config) -> bool {
 
 pub async fn create_pull_request(
     config: &Config,
+    token: &str,
     request: PrRequest<'_>,
 ) -> Result<String, PrError> {
-    let token = config
-        .github_token
-        .as_deref()
-        .ok_or_else(|| PrError::Github("GITHUB_TOKEN no configurado".into()))?;
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
         .build()

@@ -10,6 +10,7 @@ use crate::AppState;
 
 pub mod auth;
 pub mod findings;
+pub mod integrations;
 pub mod internal;
 pub mod scans;
 pub mod services;
@@ -21,6 +22,12 @@ pub fn router(state: AppState) -> Router {
         .route("/auth/logout", post(auth::logout))
         .route("/me", get(auth::me))
         .route("/org", get(auth::org))
+        .route(
+            "/integrations/github",
+            get(integrations::get_github)
+                .put(integrations::put_github)
+                .delete(integrations::delete_github),
+        )
         .route(
             "/settings/notifications",
             get(settings::get_notifications).put(settings::put_notifications),
@@ -295,7 +302,13 @@ async fn capabilities(
     axum::extract::State(state): axum::extract::State<AppState>,
     _user: crate::auth::CurrentUser,
 ) -> crate::error::ApiResult<Json<Value>> {
-    let pr = crate::github::configured(&state.config);
+    let pr = crate::integrations::token_for(&state, _user.tenant_id)
+        .await
+        .map_err(|err| {
+            tracing::error!(error = %err, "read github token");
+            crate::error::ApiError::internal()
+        })?
+        .is_some();
     Ok(Json(json!({
         "pause": true,
         "scan": true,
