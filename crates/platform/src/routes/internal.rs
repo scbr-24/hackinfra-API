@@ -608,7 +608,11 @@ pub async fn complete(
                      VALUES ($1,$2,(SELECT service_id FROM jobs WHERE id=$3),$4,$5,$6,$7,$8,
                              'investigating','exploiting',$9,$10,$11,$12,$13,$13)
                      ON CONFLICT (service_id, fingerprint) DO UPDATE SET
-                       last_seen_scan_id = $13, last_seen_at = now(), updated_at = now()
+                       last_seen_scan_id = $13, last_seen_at = now(), updated_at = now(),
+                       status = CASE WHEN findings.status = 'rejected'
+                                     THEN 'investigating' ELSE findings.status END,
+                       stage = CASE WHEN findings.status = 'rejected'
+                                    THEN 'exploiting' ELSE findings.stage END
                      RETURNING id",
                 )
                 .bind(tenant_id)
