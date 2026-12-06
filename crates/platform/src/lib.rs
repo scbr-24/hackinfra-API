@@ -20,6 +20,7 @@ pub mod integrations;
 pub mod reaper;
 pub mod routes;
 pub mod service_context;
+pub mod telegram;
 
 pub use config::Config;
 

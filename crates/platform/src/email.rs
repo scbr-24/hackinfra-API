@@ -81,13 +81,14 @@ async fn tick(state: &AppState) -> anyhow::Result<()> {
         tx.rollback().await?;
         return Ok(());
     }
-    let emails: Vec<String> =
-        sqlx::query_scalar("SELECT emails FROM notification_settings WHERE tenant_id=$1")
-            .bind(jobs[0].1)
-            .fetch_optional(&mut *tx)
-            .await?
-            .unwrap_or_default();
-    for (id, _tenant, event, finding_id, scan_id, attempts) in jobs {
+    for (id, tenant_id, event, finding_id, scan_id, attempts) in jobs {
+        // Destinatarios por fila: un lote puede mezclar filas de varios tenants.
+        let emails: Vec<String> =
+            sqlx::query_scalar("SELECT emails FROM notification_settings WHERE tenant_id=$1")
+                .bind(tenant_id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .unwrap_or_default();
         let subject = match event.as_str() {
             "new_finding" => "Nuevo hallazgo detectado",
             "pending_approval" => "Hallazgo pendiente de aprobacion",

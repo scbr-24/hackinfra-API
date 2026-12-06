@@ -22,6 +22,10 @@ pub struct Config {
     pub github_token: Option<String>,
     pub github_api_url: String,
     pub github_clone_base: String,
+    /// Token del bot de Telegram. Sin el, las alertas solo se escriben en el log.
+    pub telegram_bot_token: Option<String>,
+    /// Chat del operador de la plataforma: recibe copia de toda alerta.
+    pub telegram_operator_chat_id: Option<String>,
     pub demo: Option<DemoBootstrap>,
 }
 
@@ -103,9 +107,24 @@ impl Config {
                 .unwrap_or_else(|_| "https://github.com".into())
                 .trim_end_matches('/')
                 .to_owned(),
+            telegram_bot_token: optional("TELEGRAM_BOT_TOKEN"),
+            telegram_operator_chat_id: optional("TELEGRAM_OPERATOR_CHAT_ID").and_then(|raw| {
+                let chat_id = crate::telegram::normalize_chat_id(&raw);
+                if chat_id.is_none() {
+                    tracing::warn!("TELEGRAM_OPERATOR_CHAT_ID must be a numeric chat id; ignoring it");
+                }
+                chat_id
+            }),
             demo,
         })
     }
+}
+
+fn optional(name: &str) -> Option<String> {
+    env::var(name)
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
 }
 
 fn context_key(runner_token: &str) -> [u8; 32] {

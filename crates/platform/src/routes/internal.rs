@@ -696,7 +696,7 @@ pub async fn complete(
                 .bind(tenant_id)
                 .fetch_one(&mut *tx)
                 .await?;
-                let id: Uuid = sqlx::query_scalar(
+                let (id, stored_severity): (Uuid, String) = sqlx::query_as(
                     "INSERT INTO findings
                      (tenant_id, seq, service_id, fingerprint, host, port, title, severity,
                       status, stage, impact, validation, corpus_id, hint, path, first_seen_scan_id,
@@ -709,7 +709,7 @@ pub async fn complete(
                                      THEN 'investigating' ELSE findings.status END,
                        stage = CASE WHEN findings.status = 'rejected'
                                     THEN 'exploiting' ELSE findings.stage END
-                     RETURNING id",
+                     RETURNING id, severity",
                 )
                 .bind(tenant_id)
                 .bind(seq)
@@ -766,6 +766,14 @@ pub async fn complete(
                     Some(id),
                     scan_id,
                     format!("new_finding:{id}:{job_id}"),
+                )
+                .await;
+                crate::telegram::enqueue_finding(
+                    &mut tx,
+                    &state.config,
+                    tenant_id,
+                    id,
+                    &stored_severity,
                 )
                 .await;
                 first_finding.get_or_insert(id);
@@ -826,13 +834,14 @@ pub async fn complete(
                 .bind(tenant_id)
                 .fetch_one(&mut *tx)
                 .await?;
-                sqlx::query(
+                let (new_id, stored_severity): (Uuid, String) = sqlx::query_as(
                     "INSERT INTO findings
                      (tenant_id, seq, service_id, fingerprint, host, port, title, severity,
                       status, stage, impact, validation, corpus_id, path)
                      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'investigating','exploiting',$9,$10,$11,$12)
                      ON CONFLICT (service_id, fingerprint) DO UPDATE SET
-                       last_seen_at = now(), updated_at = now(), impact = COALESCE($9, findings.impact)",
+                       last_seen_at = now(), updated_at = now(), impact = COALESCE($9, findings.impact)
+                     RETURNING id, severity",
                 )
                 .bind(tenant_id)
                 .bind(seq)
@@ -846,8 +855,16 @@ pub async fn complete(
                 .bind(fix_note)
                 .bind(cwe)
                 .bind(path)
-                .execute(&mut *tx)
+                .fetch_one(&mut *tx)
                 .await?;
+                crate::telegram::enqueue_finding(
+                    &mut tx,
+                    &state.config,
+                    tenant_id,
+                    new_id,
+                    &stored_severity,
+                )
+                .await;
             }
         }
     }

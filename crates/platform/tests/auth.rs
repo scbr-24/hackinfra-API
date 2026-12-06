@@ -39,6 +39,8 @@ async fn setup(db: PgPool) -> Router {
         github_token: None,
         github_api_url: "https://api.github.com".into(),
         github_clone_base: "https://github.com".into(),
+        telegram_bot_token: None,
+        telegram_operator_chat_id: None,
         demo: Some(demo),
     };
     platform::app(AppState {
