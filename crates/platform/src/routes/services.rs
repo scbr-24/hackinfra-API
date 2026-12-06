@@ -178,12 +178,19 @@ fn row_to_view(row: sqlx::postgres::PgRow) -> ServiceView {
 
 #[derive(Deserialize)]
 pub struct UpdateService {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "some_value")]
     pub repo: Option<serde_json::Value>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "some_value")]
     pub repo_provider: Option<serde_json::Value>,
     #[serde(default)]
     pub branches: Option<Vec<String>>,
+}
+
+fn some_value<'de, D>(deserializer: D) -> Result<Option<serde_json::Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Some(serde_json::Value::deserialize(deserializer)?))
 }
 
 pub async fn update(
