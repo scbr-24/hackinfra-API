@@ -746,9 +746,12 @@ rama configurada. El runner:
 1. extrae el tarball en un directorio temporal;
 2. selecciona hasta 6 archivos relevantes por titulo, impacto y ruta del finding;
 3. manda solo esos fragmentos al modelo;
-4. pide un unified diff;
-5. ejecuta `git apply --check` sobre la copia temporal;
-6. si aplica, escribe `artifacts/patch.diff` en la evidencia.
+4. pide ediciones estructuradas `{files:[{path,edits:[{find,replace}]}]}`;
+5. aplica los reemplazos sobre la copia temporal;
+6. genera un diff canónico con `git diff --cached`;
+7. valida con `git apply --recount --check`;
+8. si el modelo devuelve un diff crudo, lo sanitiza y usa `--recount`;
+9. si aplica, escribe `artifacts/patch.diff` en la evidencia.
 
 El repo real nunca se modifica ni se prueba. La copia temporal se borra. El PR
 solo se crea despues de aprobar.
