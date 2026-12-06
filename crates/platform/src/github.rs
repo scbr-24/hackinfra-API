@@ -44,6 +44,7 @@ pub async fn create_pull_request(
     request: PrRequest<'_>,
 ) -> Result<String, PrError> {
     let client = reqwest::Client::builder()
+        .user_agent("HackInfra")
         .timeout(Duration::from_secs(30))
         .build()
         .map_err(|err| PrError::Github(format!("{err:#}")))?;
@@ -153,6 +154,13 @@ async fn existing_pr(
         .send()
         .await?;
     if !response.status().is_success() {
+        let status = response.status();
+        let body = response.text().await.unwrap_or_default();
+        tracing::warn!(
+            %status,
+            body = %body.chars().take(300).collect::<String>(),
+            "github existing PR lookup failed"
+        );
         return Ok(None);
     }
     let value: Value = response.json().await.unwrap_or(Value::Array(vec![]));
