@@ -162,10 +162,33 @@ pub async fn get(
         })
     });
 
+    let investigation = sqlx::query(
+        "SELECT id, state, error_code, error_detail, created_at, updated_at, finished_at
+         FROM jobs
+         WHERE finding_id=$1 AND kind='investigation'
+         ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(id)
+    .fetch_optional(&state.db)
+    .await?;
+    let investigation_json = investigation.map(|row| {
+        use sqlx::Row;
+        json!({
+            "job_id": row.get::<Uuid, _>("id"),
+            "state": row.get::<String, _>("state"),
+            "error_code": row.get::<Option<String>, _>("error_code"),
+            "error": row.get::<Option<String>, _>("error_detail"),
+            "created_at": row.get::<DateTime<Utc>, _>("created_at"),
+            "updated_at": row.get::<DateTime<Utc>, _>("updated_at"),
+            "finished_at": row.get::<Option<DateTime<Utc>>, _>("finished_at"),
+        })
+    });
+
     Ok(Json(json!({
         "finding": view,
         "patch": patch_json,
         "decision": decision_json,
+        "investigation": investigation_json,
     })))
 }
 

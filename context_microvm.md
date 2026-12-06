@@ -87,6 +87,13 @@ finding_context_secrets
   UNIQUE(request_id, field_key)
 ```
 
+`GET /api/v1/findings/{id}` expone la investigacion en dos lugares:
+
+- `finding.investigation`: resumen con `state`, `outcome`, `job_id`, `finished_at`.
+- `investigation` en la raiz de la respuesta: objeto compatible con el polling de
+  la UI (`job_id`, `state`, `error_code`, `error`, `created_at`, `updated_at`,
+  `finished_at`). El frontend usa `job_id` para consultar `GET /jobs/{id}`.
+
 Cada finding expone ademas el estado de su ultima investigacion:
 
 ```json
