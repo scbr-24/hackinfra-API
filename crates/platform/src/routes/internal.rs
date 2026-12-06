@@ -311,6 +311,7 @@ pub async fn lease(
         "tenant_id": tenant_id.to_string(),
         "target": {
             "host": target_ip,
+            "hostname": host,
             "ports": ports,
             "criticality": criticality,
             "authorization_ref": service_id.to_string(),
@@ -627,7 +628,8 @@ pub async fn complete(
         }
         if let Some(scan_id) = scan_id {
             sqlx::query(
-                "UPDATE scans SET status='completed', findings_count=$2, completed_at=now()
+                "UPDATE scans SET status='completed', findings_count=$2,
+                        tokens_used=$3, completed_at=now()
                  WHERE id=$1",
             )
             .bind(scan_id)
@@ -638,6 +640,7 @@ pub async fn complete(
                     .map(|v| v.len() as i32)
                     .unwrap_or(0),
             )
+            .bind(tokens)
             .execute(&mut *tx)
             .await?;
         }
