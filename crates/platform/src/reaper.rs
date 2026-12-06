@@ -16,7 +16,7 @@ pub fn spawn(state: AppState) {
 
 async fn reap(state: &AppState) -> anyhow::Result<()> {
     let rows = sqlx::query(
-        "SELECT l.id, l.job_id, l.tenant_id FROM leases l
+        "SELECT l.id, l.job_id FROM leases l
          WHERE l.released_at IS NULL AND l.expires_at < now()",
     )
     .fetch_all(&state.db)
