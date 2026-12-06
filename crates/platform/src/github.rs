@@ -267,10 +267,14 @@ async fn push_branch(
             String::from_utf8_lossy(&check.stderr).trim().to_string(),
         ));
     }
-    let apply = run_repo(&["apply", patch_path.to_str().unwrap_or("patch.diff")])
-        .output()
-        .await
-        .map_err(|err| PrError::Git(err.to_string()))?;
+    let apply = run_repo(&[
+        "apply",
+        "--recount",
+        patch_path.to_str().unwrap_or("patch.diff"),
+    ])
+    .output()
+    .await
+    .map_err(|err| PrError::Git(err.to_string()))?;
     if !apply.status.success() {
         return Err(PrError::PatchApply(
             String::from_utf8_lossy(&apply.stderr).trim().to_string(),
