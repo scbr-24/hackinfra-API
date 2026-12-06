@@ -87,6 +87,26 @@ finding_context_secrets
   UNIQUE(request_id, field_key)
 ```
 
+Cada finding expone ademas el estado de su ultima investigacion:
+
+```json
+"investigation": {
+  "state": "completed",
+  "outcome": "no_patch",
+  "job_id": "uuid",
+  "finished_at": "2026-12-06T07:14:51Z"
+}
+```
+
+`state`: `queued`, `leased`, `provisioning`, `running`, `paused`,
+`waiting_context`, `collecting`, `completed`, `failed`, `cancelled`.
+
+`outcome`: `patch_ready`, `no_patch` o `null`.
+
+Cuando una investigacion termina sin `patch.diff`, el finding pasa a
+`pending_approval` con `stage='validating'` para que la UI deje de mostrar el
+spinner. La evidencia queda disponible en artifacts.
+
 Reglas:
 
 - Un finding tiene como maximo un pedido `pending`.
@@ -640,6 +660,23 @@ GET  /api/accounts/2
 POST {} en rutas login/auth/session
 ```
 
+Deteccion de IDOR:
+
+1. autenticar con el broker;
+2. pedir dos IDs del mismo recurso;
+3. exigir `200` en ambos;
+4. comparar el cuerpo;
+5. si los cuerpos difieren, crear finding `CWE-639` con
+   `validation.status='needs_review'`.
+
+Ejemplo NeoPay:
+
+```text
+GET /api/accounts/1 -> 200, balance 1000
+GET /api/accounts/2 -> 200, balance 999999
+-> Posible IDOR en recurso de usuario (medium)
+```
+
 Si hay credenciales, las pruebas pasan por el broker con cookie/Bearer.
 Si no hay credenciales y aparece auth, pide contexto.
 
@@ -767,7 +804,8 @@ El finding no esta `investigating` (por ejemplo, ya esta en aprobacion).
 ### `proxy_auth_failed`
 
 El login respondio, pero una ruta autenticada sigue en 401. Revisar token/cookie
-del broker.
+del broker. El proxy debe inyectar `Authorization: Bearer <token>` o la cookie
+de sesion en cada request autenticada.
 
 ### `guest task failed: error:agent`
 
