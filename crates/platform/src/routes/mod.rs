@@ -38,6 +38,10 @@ pub fn router(state: AppState) -> Router {
         .route("/findings/{id}/investigations", post(findings::investigate))
         .route("/findings/{id}/approve", post(findings::approve))
         .route("/findings/{id}/reject", post(findings::reject))
+        .route(
+            "/findings/{id}/context",
+            get(findings::context_history).post(findings::submit_context),
+        )
         .route("/findings/{id}/artifacts", get(findings::artifacts))
         .route("/artifacts/{id}", get(findings::download))
         .route("/microvms", get(microvms))
@@ -58,6 +62,14 @@ pub fn router(state: AppState) -> Router {
         .route("/leases/{lease_id}/artifacts", post(internal::artifacts))
         .route("/leases/{lease_id}/complete", post(internal::complete))
         .route("/leases/{lease_id}/fail", post(internal::fail))
+        .route(
+            "/leases/{lease_id}/context-request",
+            post(internal::context_request),
+        )
+        .route(
+            "/leases/{lease_id}/secrets/resolve",
+            post(internal::resolve_secret),
+        )
         .route("/uploads/{*key}", put(internal::upload));
 
     Router::new()

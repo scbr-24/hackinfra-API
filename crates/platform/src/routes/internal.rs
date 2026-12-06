@@ -183,7 +183,7 @@ pub async fn lease(
     let mut tx = state.db.begin().await?;
     let row = sqlx::query(
         "SELECT id, tenant_id, service_id, kind, criticality, max_tokens,
-                deadline_seconds, scan_id, finding_id
+                deadline_seconds, scan_id, finding_id, context, secret_refs
          FROM jobs
          WHERE state = 'QUEUED'
          ORDER BY priority ASC, created_at ASC
@@ -205,6 +205,8 @@ pub async fn lease(
     let deadline_seconds: i32 = row.get("deadline_seconds");
     let scan_id: Option<Uuid> = row.get("scan_id");
     let _finding_id: Option<Uuid> = row.get("finding_id");
+    let job_context: Option<Value> = row.get("context");
+    let secret_refs: Vec<Uuid> = row.get("secret_refs");
     let service = sqlx::query("SELECT host, ports, repo FROM services WHERE id = $1")
         .bind(service_id)
         .fetch_one(&mut *tx)
@@ -328,7 +330,8 @@ pub async fn lease(
             }))
         } else { None },
         "parent_scan_id": null,
-        "secret_refs": [],
+        "context": job_context,
+        "secret_refs": secret_refs,
         "progress": null,
         "pause": { "requested": false, "paused_at_ms": null },
         "state": "PROVISIONING",
@@ -623,6 +626,29 @@ pub async fn complete(
                 .bind(scan_id)
                 .fetch_one(&mut *tx)
                 .await?;
+                if let Some(request) = finding.get("context_request") {
+                    if let Some((message, fields)) = normalize_context_request(request) {
+                        sqlx::query(
+                            "UPDATE finding_context_requests SET status='stale'
+                             WHERE finding_id=$1 AND status='pending'",
+                        )
+                        .bind(id)
+                        .execute(&mut *tx)
+                        .await?;
+                        sqlx::query(
+                            "INSERT INTO finding_context_requests
+                             (tenant_id, finding_id, job_id, message, fields)
+                             VALUES ($1,$2,$3,$4,$5)",
+                        )
+                        .bind(tenant_id)
+                        .bind(id)
+                        .bind(job_id)
+                        .bind(message)
+                        .bind(fields)
+                        .execute(&mut *tx)
+                        .await?;
+                    }
+                }
                 first_finding.get_or_insert(id);
             }
         }
@@ -741,6 +767,7 @@ pub async fn complete(
     .bind(job_id)
     .execute(&mut *tx)
     .await?;
+    purge_context_secrets(&mut tx, job_id).await?;
     tx.commit().await?;
     Ok(Json(json!({ "status": "COMPLETED" })))
 }
@@ -812,6 +839,7 @@ pub async fn fail(
             .execute(&mut *tx)
             .await?;
     }
+    purge_context_secrets(&mut tx, job_id).await?;
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -857,3 +885,259 @@ async fn runner(state: &AppState, headers: &HeaderMap) -> ApiResult<(Uuid, Strin
 }
 
 use axum::response::IntoResponse;
+
+#[derive(Deserialize)]
+pub struct ContextRequestBody {
+    pub epoch: i32,
+    pub message: String,
+    #[serde(default)]
+    pub fields: Value,
+}
+
+pub async fn context_request(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(lease_id): Path<Uuid>,
+    Json(body): Json<ContextRequestBody>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    let (runner_id, _) = runner(&state, &headers).await?;
+    let mut tx = state.db.begin().await?;
+    let row = sqlx::query(
+        "SELECT j.id, j.tenant_id, j.finding_id
+         FROM leases l JOIN jobs j ON j.id = l.job_id
+         WHERE l.id=$1 AND l.runner_id=$2 AND l.epoch=$3 AND l.released_at IS NULL
+         FOR UPDATE OF j",
+    )
+    .bind(lease_id)
+    .bind(runner_id)
+    .bind(body.epoch)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(row) = row else {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "lease_invalid",
+            "Lease vencido o ajeno",
+        ));
+    };
+    use sqlx::Row;
+    let job_id: Uuid = row.get("id");
+    let tenant_id: Uuid = row.get("tenant_id");
+    let finding_id: Option<Uuid> = row.get("finding_id");
+    let Some(finding_id) = finding_id else {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "context_not_supported",
+            "Solo una investigacion puede pedir contexto",
+        ));
+    };
+    let Some((message, fields)) = normalize_context_request(&json!({
+        "message": body.message,
+        "fields": body.fields,
+    })) else {
+        return Err(ApiError::validation(json!({
+            "message": "requerido",
+            "fields": "invalido"
+        })));
+    };
+    sqlx::query(
+        "UPDATE finding_context_requests SET status='stale'
+         WHERE finding_id=$1 AND status='pending'",
+    )
+    .bind(finding_id)
+    .execute(&mut *tx)
+    .await?;
+    let request_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO finding_context_requests
+         (tenant_id, finding_id, job_id, epoch, message, fields)
+         VALUES ($1,$2,$3,$4,$5,$6) RETURNING id",
+    )
+    .bind(tenant_id)
+    .bind(finding_id)
+    .bind(job_id)
+    .bind(body.epoch)
+    .bind(&message)
+    .bind(&fields)
+    .fetch_one(&mut *tx)
+    .await?;
+    sqlx::query("UPDATE jobs SET state='WAITING_CONTEXT' WHERE id=$1")
+        .bind(job_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "INSERT INTO job_events (job_id, from_state, to_state, actor, detail)
+         VALUES ($1,'RUNNING','WAITING_CONTEXT','runner',$2)",
+    )
+    .bind(job_id)
+    .bind(json!({ "context_request_id": request_id }))
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "UPDATE leases SET released_at=now(), release_reason='waiting_context' WHERE id=$1",
+    )
+    .bind(lease_id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("UPDATE microvms SET ended_at=now() WHERE lease_id=$1")
+        .bind(lease_id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({ "request_id": request_id, "status": "WAITING_CONTEXT" })),
+    ))
+}
+
+#[derive(Deserialize)]
+pub struct ResolveSecretBody {
+    #[serde(default)]
+    pub runner_id: Option<String>,
+    pub epoch: i32,
+    #[serde(alias = "ref")]
+    pub ref_id: String,
+    #[serde(default)]
+    pub target_host: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct ResolvedSecret {
+    pub value: String,
+    pub kind: String,
+    pub header: Option<String>,
+}
+
+pub async fn resolve_secret(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(lease_id): Path<Uuid>,
+    Json(body): Json<ResolveSecretBody>,
+) -> ApiResult<Json<ResolvedSecret>> {
+    let (runner_id, _) = runner(&state, &headers).await?;
+    let reference = body
+        .ref_id
+        .trim()
+        .strip_prefix("context:")
+        .unwrap_or(body.ref_id.trim());
+    let secret_id = Uuid::parse_str(reference)
+        .map_err(|_| ApiError::validation(json!({ "ref": "invalido" })))?;
+    let row = sqlx::query(
+        "SELECT s.id, s.nonce, s.ciphertext, s.field_key, s.finding_id, s.tenant_id
+         FROM finding_context_secrets s
+         JOIN finding_context_requests r ON r.id = s.request_id
+         JOIN leases l ON l.job_id = r.response_job_id
+         WHERE s.id=$1 AND l.id=$2 AND l.runner_id=$3 AND l.epoch=$4
+           AND l.released_at IS NULL",
+    )
+    .bind(secret_id)
+    .bind(lease_id)
+    .bind(runner_id)
+    .bind(body.epoch)
+    .fetch_optional(&state.db)
+    .await?;
+    let Some(row) = row else {
+        return Err(ApiError::not_found());
+    };
+    use sqlx::Row;
+    let value = crate::crypto::decrypt(
+        &state.config.context_key,
+        &row.get::<Vec<u8>, _>("nonce"),
+        &row.get::<Vec<u8>, _>("ciphertext"),
+    )
+    .map_err(|err| {
+        tracing::error!(error = %err, "decrypt context secret");
+        ApiError::internal()
+    })?;
+    let field_key: String = row.get("field_key");
+    let finding_id: Uuid = row.get("finding_id");
+    let tenant_id: Uuid = row.get("tenant_id");
+    sqlx::query("UPDATE finding_context_secrets SET used_at=now() WHERE id=$1")
+        .bind(secret_id)
+        .execute(&state.db)
+        .await?;
+    sqlx::query(
+        "INSERT INTO audit_log (tenant_id, action, resource_type, resource_id, detail)
+         VALUES ($1,'finding.context_secret_resolved','finding',$2,$3)",
+    )
+    .bind(tenant_id)
+    .bind(finding_id.to_string())
+    .bind(json!({
+        "field_key": field_key,
+        "lease_id": lease_id,
+        "target_host": body.target_host,
+    }))
+    .execute(&state.db)
+    .await?;
+    Ok(Json(ResolvedSecret {
+        value,
+        kind: "raw".into(),
+        header: None,
+    }))
+}
+
+fn normalize_context_request(value: &Value) -> Option<(String, Value)> {
+    let message = value.get("message").and_then(Value::as_str)?.trim();
+    if message.is_empty() || message.len() > 2000 {
+        return None;
+    }
+    let fields = value
+        .get("fields")
+        .and_then(Value::as_array)
+        .map(|fields| {
+            fields
+                .iter()
+                .take(12)
+                .filter_map(|field| {
+                    let key = field.get("key").and_then(Value::as_str)?.trim();
+                    if !valid_field_key(key) {
+                        return None;
+                    }
+                    let kind = match field.get("kind").and_then(Value::as_str) {
+                        Some("secret") => "secret",
+                        _ => "text",
+                    };
+                    let label = field
+                        .get("label")
+                        .and_then(Value::as_str)
+                        .unwrap_or(key)
+                        .chars()
+                        .take(120)
+                        .collect::<String>();
+                    Some(json!({
+                        "key": key,
+                        "label": label,
+                        "kind": kind,
+                        "required": field.get("required").and_then(Value::as_bool).unwrap_or(false),
+                        "placeholder": field.get("placeholder").and_then(Value::as_str).map(|v| v.chars().take(160).collect::<String>()),
+                        "multiline": field.get("multiline").and_then(Value::as_bool).unwrap_or(false),
+                    }))
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    Some((message.to_string(), Value::Array(fields)))
+}
+
+fn valid_field_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= 64
+        && key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+async fn purge_context_secrets(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    job_id: Uuid,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "DELETE FROM finding_context_secrets
+         WHERE request_id IN (
+             SELECT id FROM finding_context_requests WHERE response_job_id=$1
+         )",
+    )
+    .bind(job_id)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}

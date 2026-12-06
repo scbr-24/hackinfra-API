@@ -13,6 +13,8 @@ pub struct Config {
     pub public_base_url: String,
     pub evidence_root: std::path::PathBuf,
     pub runner_token: String,
+    /// AES-256 key for finding context secrets.
+    pub context_key: [u8; 32],
     pub demo: Option<DemoBootstrap>,
 }
 
@@ -52,6 +54,9 @@ impl Config {
             None
         };
 
+        let runner_token = env::var("RUNNER_TOKEN").unwrap_or_else(|_| "dev-runner-token".into());
+        let context_key = context_key(&runner_token);
+
         Ok(Self {
             database_url,
             bind_addr,
@@ -67,10 +72,34 @@ impl Config {
             evidence_root: std::env::var("HACKINFRA_EVIDENCE")
                 .map(std::path::PathBuf::from)
                 .unwrap_or_else(|_| std::path::PathBuf::from(".artifacts/evidence")),
-            runner_token: env::var("RUNNER_TOKEN").unwrap_or_else(|_| "dev-runner-token".into()),
+            runner_token,
+            context_key,
             demo,
         })
     }
+}
+
+fn context_key(runner_token: &str) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+
+    if let Ok(value) = env::var("CONTEXT_SECRET_KEY") {
+        if let Ok(bytes) = hex::decode(value.trim()) {
+            if bytes.len() == 32 {
+                let mut key = [0u8; 32];
+                key.copy_from_slice(&bytes);
+                return key;
+            }
+        }
+        tracing::warn!("CONTEXT_SECRET_KEY must be 64 hex chars; deriving a demo key");
+    } else {
+        tracing::warn!(
+            "CONTEXT_SECRET_KEY is not set; deriving the context encryption key from RUNNER_TOKEN"
+        );
+    }
+    let mut hash = Sha256::new();
+    hash.update(b"hackinfra-context-v1:");
+    hash.update(runner_token.as_bytes());
+    hash.finalize().into()
 }
 
 fn flag(name: &str, default: bool) -> bool {

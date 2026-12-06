@@ -219,6 +219,18 @@ pub async fn delete(
     .execute(&mut *tx)
     .await?;
     sqlx::query(
+        "DELETE FROM finding_context_secrets
+         WHERE request_id IN (
+             SELECT r.id FROM finding_context_requests r
+             JOIN jobs j ON j.id = r.response_job_id
+             WHERE j.service_id=$1 AND j.tenant_id=$2 AND j.state='CANCELLED'
+         )",
+    )
+    .bind(id)
+    .bind(user.tenant_id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
         "INSERT INTO lease_commands (lease_id, command, requested_by)
          SELECT l.id, 'cancel', $3
          FROM leases l JOIN jobs j ON j.id=l.job_id

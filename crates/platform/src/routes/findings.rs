@@ -32,6 +32,7 @@ pub struct FindingView {
     pub validation: Option<String>,
     pub cve: Option<String>,
     pub cwe: Option<String>,
+    pub context_request: Option<serde_json::Value>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -49,10 +50,18 @@ pub async fn list(
     user: CurrentUser,
 ) -> ApiResult<Json<Vec<FindingView>>> {
     let rows = sqlx::query(
-        "SELECT id, seq, service_id, host, port, software, title, description, severity,
-                status, stage, impact, validation, NULL::text AS cve, corpus_id AS cwe,
-                created_at, updated_at
-         FROM findings WHERE tenant_id = $1 ORDER BY created_at DESC",
+        "SELECT f.id, f.seq, f.service_id, f.host, f.port, f.software, f.title,
+                f.description, f.severity, f.status, f.stage, f.impact, f.validation,
+                NULL::text AS cve, f.corpus_id AS cwe, f.created_at, f.updated_at,
+                (SELECT jsonb_build_object(
+                            'id', r.id,
+                            'message', r.message,
+                            'fields', r.fields,
+                            'created_at', r.created_at)
+                 FROM finding_context_requests r
+                 WHERE r.finding_id = f.id AND r.status = 'pending'
+                 ORDER BY r.created_at DESC LIMIT 1) AS context_request
+         FROM findings f WHERE f.tenant_id = $1 ORDER BY f.created_at DESC",
     )
     .bind(user.tenant_id)
     .fetch_all(&state.db)
@@ -66,10 +75,18 @@ pub async fn get(
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let row = sqlx::query(
-        "SELECT id, seq, service_id, host, port, software, title, description, severity,
-                status, stage, impact, validation, NULL::text AS cve, corpus_id AS cwe,
-                created_at, updated_at
-         FROM findings WHERE id = $1 AND tenant_id = $2",
+        "SELECT f.id, f.seq, f.service_id, f.host, f.port, f.software, f.title,
+                f.description, f.severity, f.status, f.stage, f.impact, f.validation,
+                NULL::text AS cve, f.corpus_id AS cwe, f.created_at, f.updated_at,
+                (SELECT jsonb_build_object(
+                            'id', r.id,
+                            'message', r.message,
+                            'fields', r.fields,
+                            'created_at', r.created_at)
+                 FROM finding_context_requests r
+                 WHERE r.finding_id = f.id AND r.status = 'pending'
+                 ORDER BY r.created_at DESC LIMIT 1) AS context_request
+         FROM findings f WHERE f.id = $1 AND f.tenant_id = $2",
     )
     .bind(id)
     .bind(user.tenant_id)
@@ -293,6 +310,280 @@ async fn decide(
     })))
 }
 
+#[derive(Deserialize)]
+pub struct ContextBody {
+    pub request_id: Uuid,
+    #[serde(default)]
+    pub values: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+pub async fn submit_context(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path(id): Path<Uuid>,
+    Json(body): Json<ContextBody>,
+) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
+    user.require_manager()?;
+    let mut tx = state.db.begin().await?;
+    let row = sqlx::query(
+        "SELECT f.service_id, s.criticality, f.status FROM findings f
+         JOIN services s ON s.id = f.service_id
+         WHERE f.id = $1 AND f.tenant_id = $2 FOR UPDATE OF f",
+    )
+    .bind(id)
+    .bind(user.tenant_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(ApiError::not_found)?;
+    use sqlx::Row;
+    let service_id: Uuid = row.get("service_id");
+    let criticality: String = row.get("criticality");
+    let status: String = row.get("status");
+    if status != "investigating" {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "invalid_finding_status",
+            "El finding no esta abierto para investigacion",
+        ));
+    }
+
+    let request = sqlx::query(
+        "SELECT id, message, fields, status FROM finding_context_requests
+         WHERE id = $1 AND finding_id = $2 AND tenant_id = $3 FOR UPDATE",
+    )
+    .bind(body.request_id)
+    .bind(id)
+    .bind(user.tenant_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(request) = request else {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "context_request_stale",
+            "La solicitud de contexto ya fue respondida o reemplazada",
+        ));
+    };
+    if request.get::<String, _>("status") != "pending" {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "context_request_stale",
+            "La solicitud de contexto ya fue respondida o reemplazada",
+        ));
+    }
+
+    let fields: Vec<serde_json::Value> = request
+        .get::<serde_json::Value, _>("fields")
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let note = body.note.as_deref().unwrap_or("").trim().to_string();
+    let mut invalid = serde_json::Map::new();
+    if fields.is_empty() {
+        if note.is_empty() && body.values.is_empty() {
+            invalid.insert("note".into(), json!("required"));
+        }
+    }
+    let mut text_values = serde_json::Map::new();
+    let mut secrets: Vec<(String, String)> = Vec::new();
+    for field in &fields {
+        let Some(key) = field.get("key").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let required = field
+            .get("required")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let value = body.values.get(key).map(|v| v.trim()).unwrap_or("");
+        if required && value.is_empty() {
+            invalid.insert(key.to_string(), json!("required"));
+            continue;
+        }
+        if value.is_empty() {
+            continue;
+        }
+        let secret = field.get("kind").and_then(|v| v.as_str()) == Some("secret");
+        if secret {
+            if !valid_field_key(key) {
+                invalid.insert(key.to_string(), json!("invalid"));
+                continue;
+            }
+            secrets.push((key.to_string(), value.to_string()));
+        } else {
+            text_values.insert(key.to_string(), json!(value));
+        }
+    }
+    if !invalid.is_empty() {
+        return Err(ApiError::validation(serde_json::Value::Object(invalid)));
+    }
+
+    sqlx::query("DELETE FROM finding_context_secrets WHERE request_id = $1")
+        .bind(body.request_id)
+        .execute(&mut *tx)
+        .await?;
+    let mut secret_refs = Vec::new();
+    for (key, value) in &secrets {
+        let (nonce, ciphertext) = crate::crypto::encrypt(&state.config.context_key, value)
+            .map_err(|err| {
+                tracing::error!(error = %err, "encrypt context secret");
+                ApiError::internal()
+            })?;
+        let secret_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO finding_context_secrets
+             (tenant_id, request_id, finding_id, field_key, nonce, ciphertext)
+             VALUES ($1,$2,$3,$4,$5,$6) RETURNING id",
+        )
+        .bind(user.tenant_id)
+        .bind(body.request_id)
+        .bind(id)
+        .bind(key)
+        .bind(&nonce)
+        .bind(&ciphertext)
+        .fetch_one(&mut *tx)
+        .await?;
+        secret_refs.push(secret_id);
+    }
+
+    let budget: i64 = sqlx::query_scalar(&format!(
+        "SELECT budget_{} FROM tenant_settings WHERE tenant_id = $1",
+        criticality
+    ))
+    .bind(user.tenant_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .unwrap_or(25_000);
+    let priority: i16 = match criticality.as_str() {
+        "critical" => 1,
+        "high" => 2,
+        "medium" => 3,
+        _ => 4,
+    };
+    let text_values = serde_json::Value::Object(text_values);
+    let context = json!({
+        "request_id": body.request_id,
+        "message": request.get::<String, _>("message"),
+        "values": text_values.clone(),
+        "note": if note.is_empty() { None } else { Some(note.clone()) },
+    });
+    let job_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO jobs
+         (tenant_id, kind, state, service_id, finding_id, criticality, priority, max_tokens,
+          deadline_seconds, context, secret_refs)
+         VALUES ($1,'investigation','QUEUED',$2,$3,$4,$5,$6,7200,$7,$8)
+         RETURNING id",
+    )
+    .bind(user.tenant_id)
+    .bind(service_id)
+    .bind(id)
+    .bind(&criticality)
+    .bind(priority)
+    .bind(budget)
+    .bind(&context)
+    .bind(&secret_refs)
+    .fetch_one(&mut *tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO job_events (job_id, to_state, actor, detail)
+         VALUES ($1,'QUEUED','platform',$2)",
+    )
+    .bind(job_id)
+    .bind(json!({ "finding_id": id, "context_request_id": body.request_id }))
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "UPDATE finding_context_requests SET status='answered', values=$2, note=$3,
+                answered_by=$4, answered_at=now(), response_job_id=$5, secret_fields=$6
+         WHERE id=$1",
+    )
+    .bind(body.request_id)
+    .bind(&text_values)
+    .bind(if note.is_empty() {
+        None
+    } else {
+        Some(note.clone())
+    })
+    .bind(user.id)
+    .bind(job_id)
+    .bind(
+        secrets
+            .iter()
+            .map(|(key, _)| key.clone())
+            .collect::<Vec<_>>(),
+    )
+    .execute(&mut *tx)
+    .await?;
+    let key_names: Vec<&String> = secrets.iter().map(|(key, _)| key).collect();
+    sqlx::query(
+        "INSERT INTO audit_log (tenant_id, user_id, action, resource_type, resource_id, detail)
+         VALUES ($1,$2,'finding.context_responded','finding',$3,$4)",
+    )
+    .bind(user.tenant_id)
+    .bind(user.id)
+    .bind(id.to_string())
+    .bind(json!({ "request_id": body.request_id, "secret_fields": key_names }))
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("UPDATE findings SET stage='exploiting' WHERE id=$1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({ "job_id": job_id, "status": "QUEUED" })),
+    ))
+}
+
+pub async fn context_history(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let rows = sqlx::query(
+        "SELECT r.id, r.message, r.fields, r.status, r.values, r.note,
+                r.created_at, r.answered_at, r.response_job_id, r.secret_fields
+         FROM finding_context_requests r
+         JOIN findings f ON f.id = r.finding_id
+         WHERE f.id = $1 AND f.tenant_id = $2 ORDER BY r.created_at DESC",
+    )
+    .bind(id)
+    .bind(user.tenant_id)
+    .fetch_all(&state.db)
+    .await?;
+    use sqlx::Row;
+    Ok(Json(json!(rows
+        .into_iter()
+        .map(|row| {
+            let secret_fields: Vec<String> = row.get("secret_fields");
+            let secrets: serde_json::Map<String, serde_json::Value> = secret_fields
+                .iter()
+                .map(|key| (key.clone(), serde_json::Value::Null))
+                .collect();
+            json!({
+                "id": row.get::<Uuid, _>("id"),
+                "message": row.get::<String, _>("message"),
+                "fields": row.get::<serde_json::Value, _>("fields"),
+                "status": row.get::<String, _>("status"),
+                "values": row.get::<serde_json::Value, _>("values"),
+                "secrets": secrets,
+                "note": row.get::<Option<String>, _>("note"),
+                "created_at": row.get::<DateTime<Utc>, _>("created_at"),
+                "answered_at": row.get::<Option<DateTime<Utc>>, _>("answered_at"),
+                "response_job_id": row.get::<Option<Uuid>, _>("response_job_id"),
+            })
+        })
+        .collect::<Vec<_>>())))
+}
+
+fn valid_field_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= 64
+        && key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
 pub async fn artifacts(
     State(state): State<AppState>,
     user: CurrentUser,
@@ -376,6 +667,7 @@ fn row_to_view(row: sqlx::postgres::PgRow) -> FindingView {
         validation: row.get("validation"),
         cve: row.get("cve"),
         cwe: row.get("cwe"),
+        context_request: row.get("context_request"),
         created_at: row.get("created_at"),
         updated_at: row.get("updated_at"),
     }

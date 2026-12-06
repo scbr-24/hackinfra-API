@@ -57,6 +57,15 @@ async fn reap(state: &AppState) -> anyhow::Result<()> {
         .bind(serde_json::json!({ "reason": "lease_expired" }))
         .execute(&mut *tx)
         .await?;
+        sqlx::query(
+            "DELETE FROM finding_context_secrets
+             WHERE request_id IN (
+                 SELECT id FROM finding_context_requests WHERE response_job_id=$1
+             )",
+        )
+        .bind(job_id)
+        .execute(&mut *tx)
+        .await?;
         tx.commit().await?;
         tracing::warn!(%job_id, "expired lease reaped");
     }

@@ -18,6 +18,7 @@ pub enum JobState {
     Provisioning,
     Running,
     Paused,
+    WaitingContext,
     Collecting,
     Completed,
     Failed,
@@ -72,6 +73,20 @@ pub struct JobSpec {
     pub deadline_seconds: i32,
     pub scan: Option<ScanSpec>,
     pub finding: Option<FindingSpec>,
+    #[serde(default)]
+    pub context: Option<ContextSpec>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ContextSpec {
+    pub request_id: Uuid,
+    pub message: String,
+    #[serde(default)]
+    pub values: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub note: Option<String>,
+    #[serde(default)]
+    pub secret_refs: Vec<Uuid>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

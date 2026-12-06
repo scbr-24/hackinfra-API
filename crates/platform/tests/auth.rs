@@ -31,6 +31,7 @@ async fn setup(db: PgPool) -> Router {
         public_base_url: "http://127.0.0.1:8080".into(),
         evidence_root: std::path::PathBuf::from("/tmp/hackinfra-test-evidence"),
         runner_token: "test-runner".into(),
+        context_key: [9u8; 32],
         demo: Some(demo),
     };
     platform::app(AppState {
