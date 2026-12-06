@@ -36,6 +36,7 @@ async fn main() -> anyhow::Result<()> {
         db,
         config: Arc::new(config),
     };
+    platform::reaper::spawn(state.clone());
     axum::serve(listener, app(state))
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;

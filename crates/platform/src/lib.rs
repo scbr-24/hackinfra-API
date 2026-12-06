@@ -10,6 +10,7 @@ pub mod auth;
 pub mod bootstrap;
 pub mod config;
 pub mod error;
+pub mod reaper;
 pub mod routes;
 
 pub use config::Config;

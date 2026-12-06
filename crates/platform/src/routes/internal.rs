@@ -212,6 +212,21 @@ pub async fn lease(
     let host: String = service.get("host");
     let ports: Vec<i32> = service.get("ports");
     let repo: Option<String> = service.get("repo");
+    let target_port = ports.first().copied().unwrap_or(443);
+    let target_ip = tokio::net::lookup_host((host.as_str(), target_port as u16))
+        .await
+        .map_err(|err| ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "target_unresolved",
+            format!("no se pudo resolver {host}: {err}"),
+        ))?
+        .find(|addr| addr.is_ipv4())
+        .map(|addr| addr.ip().to_string())
+        .ok_or_else(|| ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "target_unresolved",
+            format!("{host} no tiene IPv4"),
+        ))?;
     let scan = if let Some(scan_id) = scan_id {
         sqlx::query("SELECT trigger, ref FROM scans WHERE id = $1")
             .bind(scan_id)
@@ -249,7 +264,7 @@ pub async fn lease(
     .bind(job_id)
     .bind(runner_id)
     .bind(max_tokens)
-    .bind(vec![format!("{host}:{}", ports.first().copied().unwrap_or(0))])
+    .bind(vec![format!("{target_ip}:{target_port}")])
     .execute(&mut *tx)
     .await?;
     sqlx::query(
@@ -291,7 +306,7 @@ pub async fn lease(
         "id": job_id.to_string(),
         "tenant_id": tenant_id.to_string(),
         "target": {
-            "host": host,
+            "host": target_ip,
             "ports": ports,
             "criticality": criticality,
             "authorization_ref": service_id.to_string(),
@@ -303,7 +318,7 @@ pub async fn lease(
         "scan": if kind == "scan" {
             Some(json!({
                 "trigger": trigger.unwrap_or_else(|| "manual".into()),
-                "scope": { "type": "network", "host": host, "ports": ports },
+                "scope": { "type": "network", "host": target_ip, "ports": ports },
                 "authorization_ref": service_id.to_string(),
             }))
         } else { None },

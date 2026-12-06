@@ -1,0 +1,59 @@
+use crate::AppState;
+use sqlx::Row;
+use tokio::time::{interval, Duration};
+
+pub fn spawn(state: AppState) {
+    tokio::spawn(async move {
+        let mut ticker = interval(Duration::from_secs(5));
+        loop {
+            ticker.tick().await;
+            if let Err(err) = reap(&state).await {
+                tracing::error!(error = %err, "lease reaper failed");
+            }
+        }
+    });
+}
+
+async fn reap(state: &AppState) -> anyhow::Result<()> {
+    let rows = sqlx::query(
+        "SELECT l.id, l.job_id, l.tenant_id FROM leases l
+         WHERE l.released_at IS NULL AND l.expires_at < now()",
+    )
+    .fetch_all(&state.db)
+    .await?;
+
+    for row in rows {
+        let lease_id: uuid::Uuid = row.get("id");
+        let job_id: uuid::Uuid = row.get("job_id");
+        let mut tx = state.db.begin().await?;
+        sqlx::query(
+            "UPDATE jobs SET state='FAILED', error_code='lease_expired',
+             error_detail='runner lease expired', finished_at=now()
+             WHERE id=$1 AND state IN ('LEASED','PROVISIONING','RUNNING','PAUSED','COLLECTING')",
+        )
+        .bind(job_id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE leases SET released_at=now(), release_reason='expired' WHERE id=$1",
+        )
+        .bind(lease_id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("UPDATE microvms SET ended_at=now() WHERE lease_id=$1")
+            .bind(lease_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "INSERT INTO job_events (job_id, to_state, actor, detail)
+             VALUES ($1,'FAILED','reaper',$2)",
+        )
+        .bind(job_id)
+        .bind(serde_json::json!({ "reason": "lease_expired" }))
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        tracing::warn!(%job_id, "expired lease reaped");
+    }
+    Ok(())
+}
