@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use axum::Router;
 use sqlx::PgPool;
-use tower_http::trace::TraceLayer;
+use tower_http::{cors::{Any, CorsLayer}, trace::TraceLayer};
 
 pub mod auth;
 pub mod bootstrap;
@@ -24,5 +24,11 @@ pub struct AppState {
 }
 
 pub fn app(state: AppState) -> Router {
-    routes::router(state).layer(TraceLayer::new_for_http())
+    let cors = CorsLayer::new()
+        .allow_origin(Any)
+        .allow_methods(Any)
+        .allow_headers(Any);
+    routes::router(state)
+        .layer(cors)
+        .layer(TraceLayer::new_for_http())
 }

@@ -56,6 +56,7 @@ pub fn router(state: AppState) -> Router {
 
     Router::new()
         .route("/healthz", get(healthz))
+        .route("/health", get(healthz))
         .nest("/api/v1", api_v1)
         .nest("/internal/v1", internal_v1)
         .layer(DefaultBodyLimit::max(96 * 1024 * 1024))
