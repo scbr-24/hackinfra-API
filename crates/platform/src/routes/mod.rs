@@ -28,7 +28,9 @@ pub fn router(state: AppState) -> Router {
         .route("/services", get(services::list).post(services::create))
         .route(
             "/services/{id}",
-            get(services::get).delete(services::delete),
+            get(services::get)
+                .patch(services::update)
+                .delete(services::delete),
         )
         .route("/services/{id}/verify", post(services::verify))
         .route(
@@ -289,7 +291,11 @@ async fn providers(
     Ok(Json(json!({ "providers": [] })))
 }
 
-async fn capabilities(_user: crate::auth::CurrentUser) -> crate::error::ApiResult<Json<Value>> {
+async fn capabilities(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    _user: crate::auth::CurrentUser,
+) -> crate::error::ApiResult<Json<Value>> {
+    let pr = crate::github::configured(&state.config);
     Ok(Json(json!({
         "pause": true,
         "scan": true,
@@ -297,8 +303,8 @@ async fn capabilities(_user: crate::auth::CurrentUser) -> crate::error::ApiResul
         "secrets_http": false,
         "secrets_ssh": false,
         "provider_health": true,
-        "apply_patch": false,
-        "hub": false
+        "apply_patch": pr,
+        "hub": pr
     })))
 }
 

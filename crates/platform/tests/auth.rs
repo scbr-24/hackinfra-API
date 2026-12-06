@@ -36,6 +36,9 @@ async fn setup(db: PgPool) -> Router {
         email_from: None,
         resend_api_key: None,
         app_url: "http://localhost:3000".into(),
+        github_token: None,
+        github_api_url: "https://api.github.com".into(),
+        github_clone_base: "https://github.com".into(),
         demo: Some(demo),
     };
     platform::app(AppState {

@@ -325,14 +325,19 @@ async fn decide(
         return Err(ApiError::validation(json!({ "reason": "requerido" })));
     }
     let mut tx = state.db.begin().await?;
-    let status: String = sqlx::query_scalar(
-        "SELECT status FROM findings WHERE id = $1 AND tenant_id = $2 FOR UPDATE",
+    let row = sqlx::query(
+        "SELECT f.status, f.seq, f.title, f.severity, f.impact, f.validation,
+                f.corpus_id, s.repo, s.repo_provider, s.branches
+         FROM findings f JOIN services s ON s.id=f.service_id
+         WHERE f.id=$1 AND f.tenant_id=$2 FOR UPDATE OF f",
     )
     .bind(id)
     .bind(user.tenant_id)
     .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(ApiError::not_found)?;
+    use sqlx::Row;
+    let status: String = row.get("status");
     if status != "pending_approval" {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
@@ -340,12 +345,77 @@ async fn decide(
             "El finding no esta pendiente de aprobacion",
         ));
     }
-    let patch_id: Option<Uuid> = sqlx::query_scalar(
-        "SELECT id FROM patches WHERE finding_id = $1 ORDER BY created_at DESC LIMIT 1",
+    let patch_row = sqlx::query(
+        "SELECT id, diff, fix_note, validation_detail FROM patches
+         WHERE finding_id=$1 ORDER BY created_at DESC LIMIT 1",
     )
     .bind(id)
     .fetch_optional(&mut *tx)
     .await?;
+    let patch_id: Option<Uuid> = patch_row.as_ref().map(|row| row.get("id"));
+    let mut pr_url = body.pr_url.clone();
+    let mut pr_mode = "manual";
+    if action == "approve" && crate::github::configured(&state.config) {
+        let provider: Option<String> = row.get("repo_provider");
+        if provider.as_deref() == Some("github") {
+            if let Some(repo) = row.get::<Option<String>, _>("repo") {
+                let patch = patch_row
+                    .as_ref()
+                    .map(|row| row.get::<String, _>("diff"))
+                    .ok_or_else(|| {
+                        ApiError::new(
+                            StatusCode::CONFLICT,
+                            "patch_missing",
+                            "No hay patch.diff para crear el PR",
+                        )
+                    })?;
+                let branches: Vec<String> = row.get("branches");
+                let fix_note: Option<String> =
+                    patch_row.as_ref().and_then(|row| row.get("fix_note"));
+                let validation_detail: Option<String> = patch_row
+                    .as_ref()
+                    .and_then(|row| row.get("validation_detail"));
+                let seq: i64 = row.get("seq");
+                let title: String = row.get("title");
+                let severity: String = row.get("severity");
+                let cwe: Option<String> = row.get("corpus_id");
+                let impact: Option<String> = row.get("impact");
+                let request = crate::github::PrRequest {
+                    repo: &repo,
+                    base_branch: branches.first().map(String::as_str),
+                    seq,
+                    title: &title,
+                    severity: &severity,
+                    cwe: cwe.as_deref(),
+                    cve: None,
+                    impact: impact.as_deref(),
+                    fix_note: fix_note.as_deref(),
+                    validation: validation_detail.as_deref(),
+                    patch: &patch,
+                };
+                match crate::github::create_pull_request(&state.config, request).await {
+                    Ok(url) => {
+                        pr_url = Some(url);
+                        pr_mode = "auto";
+                    }
+                    Err(crate::github::PrError::PatchApply(detail)) => {
+                        return Err(ApiError::new(
+                            StatusCode::UNPROCESSABLE_ENTITY,
+                            "patch_does_not_apply",
+                            format!("El patch no aplica limpio: {detail}"),
+                        ))
+                    }
+                    Err(err) => {
+                        return Err(ApiError::new(
+                            StatusCode::BAD_GATEWAY,
+                            "pr_creation_failed",
+                            format!("No se pudo crear el PR: {err}"),
+                        ))
+                    }
+                }
+            }
+        }
+    }
     sqlx::query(
         "INSERT INTO decisions (tenant_id, finding_id, patch_id, user_id, action, reason, pr_url)
          VALUES ($1,$2,$3,$4,$5,$6,$7)",
@@ -356,7 +426,7 @@ async fn decide(
     .bind(user.id)
     .bind(action)
     .bind(&body.reason)
-    .bind(&body.pr_url)
+    .bind(&pr_url)
     .execute(&mut *tx)
     .await?;
     let new_status = if action == "approve" {
@@ -377,15 +447,20 @@ async fn decide(
     .bind(user.id)
     .bind(format!("finding.{action}"))
     .bind(id.to_string())
-    .bind(json!({ "reason": body.reason, "pr_url": body.pr_url }))
+    .bind(json!({ "reason": body.reason, "pr_url": pr_url }))
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
     Ok(Json(json!({
         "status": new_status,
-        "pr_mode": "manual",
+        "pr_mode": pr_mode,
+        "pr_url": pr_url,
         "message": if action == "approve" {
-            "Aprobado. Abre el PR manualmente con el diff."
+            if pr_mode == "auto" {
+                "Aprobado. Pull request creado."
+            } else {
+                "Aprobado. Abre el PR manualmente con el diff."
+            }
         } else {
             "Rechazado."
         }

@@ -176,6 +176,108 @@ fn row_to_view(row: sqlx::postgres::PgRow) -> ServiceView {
     }
 }
 
+#[derive(Deserialize)]
+pub struct UpdateService {
+    #[serde(default)]
+    pub repo: Option<serde_json::Value>,
+    #[serde(default)]
+    pub repo_provider: Option<serde_json::Value>,
+    #[serde(default)]
+    pub branches: Option<Vec<String>>,
+}
+
+pub async fn update(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path(id): Path<Uuid>,
+    Json(body): Json<UpdateService>,
+) -> ApiResult<Json<ServiceView>> {
+    user.require_manager()?;
+    let mut tx = state.db.begin().await?;
+    let row = sqlx::query(
+        "SELECT repo, repo_provider, branches FROM services
+         WHERE id=$1 AND tenant_id=$2 AND deleted_at IS NULL FOR UPDATE",
+    )
+    .bind(id)
+    .bind(user.tenant_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(ApiError::not_found)?;
+    use sqlx::Row;
+    let old_repo: Option<String> = row.get("repo");
+    let old_provider: Option<String> = row.get("repo_provider");
+    let old_branches: Vec<String> = row.get("branches");
+    let (repo, provider) = match (&body.repo, &body.repo_provider) {
+        (Some(serde_json::Value::Null), _) => (None, None),
+        (Some(serde_json::Value::String(repo)), provider) => {
+            let repo = repo.trim().to_string();
+            let valid = repo
+                .split_once('/')
+                .map(|(owner, name)| {
+                    !owner.is_empty()
+                        && !name.is_empty()
+                        && !owner.contains('/')
+                        && !name.contains('/')
+                        && repo.len() <= 200
+                })
+                .unwrap_or(false);
+            if !valid {
+                return Err(ApiError::validation(
+                    json!({ "repo": "formato owner/repo" }),
+                ));
+            }
+            let provider = match provider {
+                Some(serde_json::Value::String(value)) => value.to_lowercase(),
+                _ => old_provider.clone().unwrap_or_else(|| "github".into()),
+            };
+            if !matches!(provider.as_str(), "github" | "gitlab") {
+                return Err(ApiError::validation(json!({ "repo_provider": "invalido" })));
+            }
+            (Some(repo), Some(provider))
+        }
+        (None, Some(serde_json::Value::Null)) => (old_repo, None),
+        (None, Some(serde_json::Value::String(value))) => {
+            let value = value.to_lowercase();
+            if !matches!(value.as_str(), "github" | "gitlab") {
+                return Err(ApiError::validation(json!({ "repo_provider": "invalido" })));
+            }
+            (old_repo, Some(value))
+        }
+        (None, None) => (old_repo, old_provider),
+        _ => {
+            return Err(ApiError::validation(json!({ "repo": "invalido" })));
+        }
+    };
+    let branches = body.branches.unwrap_or(old_branches);
+    if repo.is_some() && branches.is_empty() {
+        return Err(ApiError::validation(
+            json!({ "branches": "requerido con repo" }),
+        ));
+    }
+    if branches.len() > 20 || branches.iter().any(|b| b.is_empty() || b.len() > 200) {
+        return Err(ApiError::validation(json!({ "branches": "invalido" })));
+    }
+    sqlx::query("UPDATE services SET repo=$2, repo_provider=$3, branches=$4 WHERE id=$1")
+        .bind(id)
+        .bind(&repo)
+        .bind(&provider)
+        .bind(&branches)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "INSERT INTO audit_log (tenant_id, user_id, action, resource_type, resource_id, detail)
+         VALUES ($1,$2,'service.repo_updated','service',$3,$4)",
+    )
+    .bind(user.tenant_id)
+    .bind(user.id)
+    .bind(id.to_string())
+    .bind(json!({ "repo": repo, "repo_provider": provider, "branches": branches }))
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    get(State(state), user, Path(id)).await
+}
+
 pub async fn delete(
     State(state): State<AppState>,
     user: CurrentUser,

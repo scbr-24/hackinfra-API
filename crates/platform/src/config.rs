@@ -19,6 +19,9 @@ pub struct Config {
     pub email_from: Option<String>,
     pub resend_api_key: Option<String>,
     pub app_url: String,
+    pub github_token: Option<String>,
+    pub github_api_url: String,
+    pub github_clone_base: String,
     pub demo: Option<DemoBootstrap>,
 }
 
@@ -87,6 +90,17 @@ impl Config {
                 .filter(|value| !value.is_empty()),
             app_url: env::var("APP_URL")
                 .unwrap_or_else(|_| "http://localhost:3000".into())
+                .trim_end_matches('/')
+                .to_owned(),
+            github_token: env::var("GITHUB_TOKEN")
+                .ok()
+                .filter(|value| !value.is_empty()),
+            github_api_url: env::var("GITHUB_API_URL")
+                .unwrap_or_else(|_| "https://api.github.com".into())
+                .trim_end_matches('/')
+                .to_owned(),
+            github_clone_base: env::var("GITHUB_CLONE_BASE")
+                .unwrap_or_else(|_| "https://github.com".into())
                 .trim_end_matches('/')
                 .to_owned(),
             demo,

@@ -289,6 +289,18 @@ service.context_updated
 
 Sin valores.
 
+### PATCH `/api/v1/services/{id}`
+
+Auth: admin. Permite agregar o quitar el repositorio despues del alta.
+
+```json
+{"repo":"acme/api","repo_provider":"github","branches":["main"]}
+```
+
+`repo` y `repo_provider` aceptan `null` para quitar el repositorio.
+Responde el mismo shape que `GET /services/{id}` y audita
+`service.repo_updated`.
+
 ### DELETE `/api/v1/services/{id}/context`
 
 Auth: admin. Borra `service_access` y `service_secrets`. Responde `204`.
@@ -718,6 +730,46 @@ GET /api/v1/artifacts/{id}
 Nota: los jobs fallidos no suben evidencia; queda solo en la laptop del runner.
 
 ---
+
+## 12.b Pull request automatico
+
+Si `GITHUB_TOKEN` esta configurado, `apply_patch` y `hub` son `true`.
+Al aprobar un finding con `pending_approval`, repo GitHub y `patch.diff`:
+
+1. toma `branches[0]` o la rama por defecto del repo;
+2. crea una rama `hackinfra/VULN-{seq}-{slug}`;
+3. clona con token, ejecuta `git apply --check` y `git apply`;
+4. hace commit y push;
+5. abre el PR con titulo, impacto, CWE/CVE, fix note, validacion y diff;
+6. guarda `pr_url` en la decision.
+
+Respuesta:
+
+```json
+{
+  "status": "approved",
+  "pr_mode": "auto",
+  "pr_url": "https://github.com/acme/api/pull/42",
+  "message": "Aprobado. Pull request creado."
+}
+```
+
+Errores:
+
+```text
+409 repo_required?         no se usa: sin repo queda pr_mode manual
+409 patch_missing          no hay patch.diff
+422 patch_does_not_apply   git apply fallo
+502 pr_creation_failed     GitHub fallo
+```
+
+Variables:
+
+```text
+GITHUB_TOKEN          token con contents:write y pull_requests:write
+GITHUB_API_URL        default https://api.github.com
+GITHUB_CLONE_BASE     default https://github.com (tests)
+```
 
 ## 13. Cancelacion
 
