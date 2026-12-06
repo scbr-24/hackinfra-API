@@ -1,0 +1,3 @@
+# Mientras crates/platform se compile fuera del workspace (Cargo.toml raiz es de Track C).
+/target
+/Cargo.lock
