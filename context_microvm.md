@@ -911,6 +911,35 @@ El link es:
 {APP_URL}/vulnerabilidades?hallazgo={finding_id}
 ```
 
+### Alertas por Telegram
+
+Cada hallazgo guardado con severidad `critical` o `high` (de un scan o de una
+investigacion) encola un mensaje en `telegram_outbox`, una fila por chat. Un
+hallazgo avisa una sola vez a cada chat, aunque vuelva a aparecer en scans
+posteriores. No depende de `events` ni de `digest`.
+
+Destinatarios:
+
+```text
+notification_settings.telegram_chat_ids   chats del tenant (PUT /settings/notifications)
+TELEGRAM_OPERATOR_CHAT_ID                 operador de la plataforma; recibe copia de todo
+```
+
+Variables:
+
+```text
+TELEGRAM_BOT_TOKEN          token del bot (de @BotFather); sin el, solo se escribe en el log
+TELEGRAM_OPERATOR_CHAT_ID   chat id numerico del operador
+```
+
+El envio es `POST api.telegram.org/bot{token}/sendMessage`. El destinatario
+debe haber iniciado el bot (o el bot estar en el grupo). El mensaje lleva
+severidad, host y link, sin detalles de la vulnerabilidad.
+
+Reintentos como en email. Un `400`/`403` de Telegram (chat inexistente o bot
+bloqueado) marca la fila `failed` sin reintentar; el detalle queda en
+`last_error`.
+
 ---
 
 ## 16. Errores tipicos
@@ -960,6 +989,8 @@ EMAIL_PROVIDER
 EMAIL_FROM
 RESEND_API_KEY
 APP_URL
+TELEGRAM_BOT_TOKEN
+TELEGRAM_OPERATOR_CHAT_ID
 ```
 
 Runner:
