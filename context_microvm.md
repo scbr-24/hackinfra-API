@@ -721,7 +721,11 @@ Nota: los jobs fallidos no suben evidencia; queda solo en la laptop del runner.
 
 ## 13. Cancelacion
 
-`POST /api/v1/microvms/{id}/stop`:
+`POST /api/v1/microvms/{job_id}/stop`:
+
+Si el job esta `QUEUED`, se cancela directamente: job `CANCELLED`, lease
+liberado, microVM terminada, auditado. Si ya es terminal, responde `204`
+idempotente. Si hay microVM activa:
 
 1. inserta `lease_commands.command='cancel'`;
 2. el heartbeat entrega `cancel`;

@@ -188,27 +188,97 @@ async fn command(
     command: &str,
 ) -> crate::error::ApiResult<axum::http::StatusCode> {
     user.require_manager()?;
+    let mut tx = state.db.begin().await?;
     let lease_id: Option<uuid::Uuid> = sqlx::query_scalar(
         "SELECT m.lease_id FROM microvms m JOIN leases l ON l.id=m.lease_id
          WHERE m.id=$1 AND m.tenant_id=$2 AND m.ended_at IS NULL AND l.released_at IS NULL",
     )
     .bind(microvm_id)
     .bind(user.tenant_id)
-    .fetch_optional(&state.db)
+    .fetch_optional(&mut *tx)
     .await?;
-    let Some(lease_id) = lease_id else {
+    if let Some(lease_id) = lease_id {
+        sqlx::query(
+            "INSERT INTO lease_commands (lease_id, command, requested_by) VALUES ($1,$2,$3)",
+        )
+        .bind(lease_id)
+        .bind(command)
+        .bind(user.id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        return Ok(axum::http::StatusCode::ACCEPTED);
+    }
+
+    let job_id =
+        uuid::Uuid::parse_str(microvm_id).map_err(|_| crate::error::ApiError::not_found())?;
+    let job =
+        sqlx::query("SELECT state, scan_id FROM jobs WHERE id=$1 AND tenant_id=$2 FOR UPDATE")
+            .bind(job_id)
+            .bind(user.tenant_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(crate::error::ApiError::not_found)?;
+    use sqlx::Row;
+    let job_state: String = job.get("state");
+    let scan_id: Option<uuid::Uuid> = job.get("scan_id");
+    if command != "cancel" {
         return Err(crate::error::ApiError::new(
             axum::http::StatusCode::CONFLICT,
             "microvm_not_active",
             "La microVM no esta activa",
         ));
-    };
-    sqlx::query("INSERT INTO lease_commands (lease_id, command, requested_by) VALUES ($1,$2,$3)")
-        .bind(lease_id)
-        .bind(command)
-        .bind(user.id)
-        .execute(&state.db)
+    }
+    if matches!(job_state.as_str(), "COMPLETED" | "FAILED" | "CANCELLED") {
+        tx.commit().await?;
+        return Ok(axum::http::StatusCode::NO_CONTENT);
+    }
+
+    // Job en cola o sin microVM activa: se cancela directamente.
+    sqlx::query(
+        "UPDATE jobs SET state='CANCELLED', error_code='cancelled',
+                error_detail='stopped by user', finished_at=now()
+         WHERE id=$1",
+    )
+    .bind(job_id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "UPDATE leases SET released_at=now(), release_reason='cancelled'
+         WHERE job_id=$1 AND released_at IS NULL",
+    )
+    .bind(job_id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("UPDATE microvms SET ended_at=now() WHERE job_id=$1 AND ended_at IS NULL")
+        .bind(job_id)
+        .execute(&mut *tx)
         .await?;
+    if let Some(scan_id) = scan_id {
+        sqlx::query("UPDATE scans SET status='failed', completed_at=now() WHERE id=$1")
+            .bind(scan_id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    sqlx::query(
+        "INSERT INTO job_events (job_id, from_state, to_state, actor, detail)
+         VALUES ($1,$2,'CANCELLED','user',$3)",
+    )
+    .bind(job_id)
+    .bind(&job_state)
+    .bind(json!({ "reason": "stopped_by_user" }))
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO audit_log (tenant_id, user_id, action, resource_type, resource_id, detail)
+         VALUES ($1,$2,'job.cancel','job',$3,'{}')",
+    )
+    .bind(user.tenant_id)
+    .bind(user.id)
+    .bind(job_id.to_string())
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
     Ok(axum::http::StatusCode::ACCEPTED)
 }
 
