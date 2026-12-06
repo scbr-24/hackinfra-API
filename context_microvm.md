@@ -859,7 +859,9 @@ HACKINFRA_EVIDENCE
 HACKINFRA_NET_MODE=isolated|shared
 HACKINFRA_CORPUS
 INFERENCE_PROVIDERS
-INFERENCE_MODEL
+INFERENCE_MODEL              fallback para ambos agentes
+INFERENCE_MODEL_SCAN         modelo del agente de scan
+INFERENCE_MODEL_INVESTIGATION modelo del agente de investigacion
 INFERENCE_API_KEY
 ```
 
