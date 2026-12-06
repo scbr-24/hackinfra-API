@@ -729,27 +729,58 @@ pub async fn fail(
     let (runner_id, _) = runner(&state, &headers).await?;
     let (job_id, _) = lease_job(&state, lease_id, runner_id).await?;
     let mut tx = state.db.begin().await?;
-    sqlx::query("UPDATE jobs SET state='FAILED', error_code=$2, error_detail=$3, finished_at=now() WHERE id=$1")
-        .bind(job_id)
-        .bind(body.error_code.as_deref().unwrap_or("guest_error"))
-        .bind(&body.error)
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query("UPDATE leases SET released_at=now(), release_reason='failed' WHERE id=$1")
-        .bind(lease_id)
-        .execute(&mut *tx)
-        .await?;
+    let cancelled: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM lease_commands WHERE lease_id=$1 AND command='cancel')",
+    )
+    .bind(lease_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    let final_state = if cancelled { "CANCELLED" } else { "FAILED" };
+    let error_code = if cancelled {
+        "cancelled"
+    } else {
+        body.error_code.as_deref().unwrap_or("guest_error")
+    };
+    sqlx::query(
+        "UPDATE jobs SET state=$2, error_code=$3, error_detail=$4, finished_at=now() WHERE id=$1",
+    )
+    .bind(job_id)
+    .bind(final_state)
+    .bind(error_code)
+    .bind(&body.error)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "UPDATE leases SET released_at=now(), release_reason=$2 WHERE id=$1",
+    )
+    .bind(lease_id)
+    .bind(if cancelled { "cancelled" } else { "failed" })
+    .execute(&mut *tx)
+    .await?;
     sqlx::query("UPDATE microvms SET ended_at=now() WHERE lease_id=$1")
         .bind(lease_id)
         .execute(&mut *tx)
         .await?;
     sqlx::query(
-        "INSERT INTO job_events (job_id, to_state, actor, detail) VALUES ($1,'FAILED','runner',$2)",
+        "INSERT INTO job_events (job_id, to_state, actor, detail) VALUES ($1,$2,'runner',$3)",
     )
     .bind(job_id)
+    .bind(final_state)
     .bind(json!({ "error": body.error }))
     .execute(&mut *tx)
     .await?;
+    if let Some(scan_id) = sqlx::query_scalar::<_, Option<Uuid>>(
+        "SELECT scan_id FROM jobs WHERE id=$1",
+    )
+    .bind(job_id)
+    .fetch_one(&mut *tx)
+    .await?
+    {
+        sqlx::query("UPDATE scans SET status='failed', completed_at=now() WHERE id=$1")
+            .bind(scan_id)
+            .execute(&mut *tx)
+            .await?;
+    }
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }
