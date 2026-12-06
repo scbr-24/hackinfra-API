@@ -61,7 +61,11 @@ pub async fn list(
                  FROM finding_context_requests r
                  WHERE r.finding_id = f.id AND r.status = 'pending'
                  ORDER BY r.created_at DESC LIMIT 1) AS context_request
-         FROM findings f WHERE f.tenant_id = $1 ORDER BY f.created_at DESC",
+         FROM findings f
+         WHERE f.tenant_id = $1
+           AND EXISTS (SELECT 1 FROM services s
+                       WHERE s.id = f.service_id AND s.deleted_at IS NULL)
+         ORDER BY f.created_at DESC",
     )
     .bind(user.tenant_id)
     .fetch_all(&state.db)
@@ -86,7 +90,10 @@ pub async fn get(
                  FROM finding_context_requests r
                  WHERE r.finding_id = f.id AND r.status = 'pending'
                  ORDER BY r.created_at DESC LIMIT 1) AS context_request
-         FROM findings f WHERE f.id = $1 AND f.tenant_id = $2",
+         FROM findings f
+         WHERE f.id = $1 AND f.tenant_id = $2
+           AND EXISTS (SELECT 1 FROM services s
+                       WHERE s.id = f.service_id AND s.deleted_at IS NULL)",
     )
     .bind(id)
     .bind(user.tenant_id)
@@ -145,9 +152,10 @@ pub async fn investigate(
     user.require_manager()?;
     let mut tx = state.db.begin().await?;
     let row = sqlx::query(
-        "SELECT f.service_id, s.criticality, f.status FROM findings f
+        "SELECT f.service_id, s.criticality, f.status, s.verified_at, s.deleted_at
+         FROM findings f
          JOIN services s ON s.id = f.service_id
-         WHERE f.id = $1 AND f.tenant_id = $2 FOR UPDATE",
+         WHERE f.id = $1 AND f.tenant_id = $2 FOR UPDATE OF f",
     )
     .bind(id)
     .bind(user.tenant_id)
@@ -158,6 +166,15 @@ pub async fn investigate(
     let service_id: Uuid = row.get("service_id");
     let criticality: String = row.get("criticality");
     let status: String = row.get("status");
+    let verified: Option<DateTime<Utc>> = row.get("verified_at");
+    let deleted: Option<DateTime<Utc>> = row.get("deleted_at");
+    if deleted.is_some() || verified.is_none() {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "service_not_verified",
+            "El servicio del finding no esta activo o verificado",
+        ));
+    }
     if status != "investigating" {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
@@ -328,7 +345,8 @@ pub async fn submit_context(
     user.require_manager()?;
     let mut tx = state.db.begin().await?;
     let row = sqlx::query(
-        "SELECT f.service_id, s.criticality, f.status FROM findings f
+        "SELECT f.service_id, s.criticality, f.status, s.verified_at, s.deleted_at
+         FROM findings f
          JOIN services s ON s.id = f.service_id
          WHERE f.id = $1 AND f.tenant_id = $2 FOR UPDATE OF f",
     )
@@ -341,6 +359,15 @@ pub async fn submit_context(
     let service_id: Uuid = row.get("service_id");
     let criticality: String = row.get("criticality");
     let status: String = row.get("status");
+    let verified: Option<DateTime<Utc>> = row.get("verified_at");
+    let deleted: Option<DateTime<Utc>> = row.get("deleted_at");
+    if deleted.is_some() || verified.is_none() {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "service_not_verified",
+            "El servicio del finding no esta activo o verificado",
+        ));
+    }
     if status != "investigating" {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
