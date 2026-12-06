@@ -33,6 +33,7 @@ pub struct FindingView {
     pub cve: Option<String>,
     pub cwe: Option<String>,
     pub context_request: Option<serde_json::Value>,
+    pub investigation: Option<serde_json::Value>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -53,6 +54,30 @@ pub async fn list(
         "SELECT f.id, f.seq, f.service_id, f.host, f.port, f.software, f.title,
                 f.description, f.severity, f.status, f.stage, f.impact, f.validation,
                 NULL::text AS cve, f.corpus_id AS cwe, f.created_at, f.updated_at,
+                (SELECT jsonb_build_object(
+                            'state', lower(j.state),
+                            'outcome', CASE WHEN j.state='COMPLETED' AND EXISTS (
+                                            SELECT 1 FROM patches p WHERE p.job_id=j.id)
+                                          THEN 'patch_ready'
+                                          WHEN j.state='COMPLETED' THEN 'no_patch'
+                                          ELSE NULL END,
+                            'job_id', j.id,
+                            'finished_at', j.finished_at)
+                 FROM jobs j
+                 WHERE j.finding_id=f.id AND j.kind='investigation'
+                 ORDER BY j.created_at DESC LIMIT 1) AS investigation,
+                (SELECT jsonb_build_object(
+                            'state', lower(j.state),
+                            'outcome', CASE WHEN j.state='COMPLETED' AND EXISTS (
+                                            SELECT 1 FROM patches p WHERE p.job_id=j.id)
+                                          THEN 'patch_ready'
+                                          WHEN j.state='COMPLETED' THEN 'no_patch'
+                                          ELSE NULL END,
+                            'job_id', j.id,
+                            'finished_at', j.finished_at)
+                 FROM jobs j
+                 WHERE j.finding_id=f.id AND j.kind='investigation'
+                 ORDER BY j.created_at DESC LIMIT 1) AS investigation,
                 (SELECT jsonb_build_object(
                             'id', r.id,
                             'message', r.message,
@@ -721,6 +746,7 @@ fn row_to_view(row: sqlx::postgres::PgRow) -> FindingView {
         cve: row.get("cve"),
         cwe: row.get("cwe"),
         context_request: row.get("context_request"),
+        investigation: row.get("investigation"),
         created_at: row.get("created_at"),
         updated_at: row.get("updated_at"),
     }

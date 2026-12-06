@@ -779,6 +779,7 @@ pub async fn complete(
         .await?;
     }
 
+    let mut investigation_patch = false;
     if kind == "investigation" {
         if let Some(finding_id) = finding_id {
             let report = body.result.get("report").cloned().unwrap_or(Value::Null);
@@ -818,6 +819,7 @@ pub async fn complete(
                     .bind(validation)
                     .execute(&mut *tx)
                     .await?;
+                    investigation_patch = true;
                     sqlx::query("UPDATE findings SET status='pending_approval', stage='validating', impact=COALESCE($2,impact), validation=$3 WHERE id=$1")
                         .bind(finding_id)
                         .bind(report.get("impact_confirmed").and_then(Value::as_str))
@@ -834,6 +836,25 @@ pub async fn complete(
                     )
                     .await;
                 }
+            }
+            if !investigation_patch {
+                sqlx::query(
+                    "UPDATE findings SET status='pending_approval', stage='validating',
+                            validation=COALESCE(validation,'Investigacion completada sin parche; revisar evidencia')
+                     WHERE id=$1 AND status='investigating'",
+                )
+                .bind(finding_id)
+                .execute(&mut *tx)
+                .await?;
+                let _ = crate::email::enqueue(
+                    &mut tx,
+                    tenant_id,
+                    "pending_approval",
+                    Some(finding_id),
+                    None,
+                    format!("pending_approval:{finding_id}:{job_id}"),
+                )
+                .await;
             }
         }
     }
