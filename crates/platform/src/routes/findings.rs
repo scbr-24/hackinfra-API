@@ -171,17 +171,25 @@ pub async fn get(
     .bind(id)
     .fetch_optional(&state.db)
     .await?;
-    let investigation_json = investigation.map(|row| {
+    let investigation_json = investigation.and_then(|row| {
         use sqlx::Row;
-        json!({
+        let state: String = row.get("state");
+        // Una investigacion terminal no debe ocultar el boton de reinicio ni
+        // competir con el job recien encolado en la sesion actual.
+        if view.status == "investigating"
+            && matches!(state.as_str(), "COMPLETED" | "FAILED" | "CANCELLED")
+        {
+            return None;
+        }
+        Some(json!({
             "job_id": row.get::<Uuid, _>("id"),
-            "state": row.get::<String, _>("state"),
+            "state": state,
             "error_code": row.get::<Option<String>, _>("error_code"),
             "error": row.get::<Option<String>, _>("error_detail"),
             "created_at": row.get::<DateTime<Utc>, _>("created_at"),
             "updated_at": row.get::<DateTime<Utc>, _>("updated_at"),
             "finished_at": row.get::<Option<DateTime<Utc>>, _>("finished_at"),
-        })
+        }))
     });
 
     Ok(Json(json!({
