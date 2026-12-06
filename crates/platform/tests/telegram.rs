@@ -112,7 +112,7 @@ async fn critical_and_high_findings_queue_one_row_per_chat(db: PgPool) {
     enqueue(&db, &config, tenant_id, critical, "critical").await;
     assert_eq!(
         chats(&db, critical).await,
-        vec!["-1003000000003", OPERATOR, "200000002"]
+        vec![OPERATOR, "-1003000000003", "200000002"]
     );
 
     // El mismo hallazgo visto otra vez no vuelve a avisar.
@@ -186,7 +186,10 @@ async fn settings_validate_and_keep_chat_ids(db: PgPool) {
     bad["telegram_chat_ids"] = json!(["@micanal"]);
     let (status, body) = call(&app, put_settings(&token, bad)).await;
     assert!(status.is_client_error(), "{status} {body}");
-    assert!(body["error"]["fields"]["telegram_chat_ids"].is_string(), "{body}");
+    assert!(
+        body["error"]["fields"]["telegram_chat_ids"].is_string(),
+        "{body}"
+    );
 
     // Valido: se recorta y se deduplica.
     let mut good = base.clone();

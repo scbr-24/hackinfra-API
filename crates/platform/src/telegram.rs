@@ -244,8 +244,14 @@ mod tests {
 
     #[test]
     fn validates_chat_ids() {
-        assert_eq!(normalize_chat_id(" 123456789 ").as_deref(), Some("123456789"));
-        assert_eq!(normalize_chat_id("-1001234567890").as_deref(), Some("-1001234567890"));
+        assert_eq!(
+            normalize_chat_id(" 123456789 ").as_deref(),
+            Some("123456789")
+        );
+        assert_eq!(
+            normalize_chat_id("-1001234567890").as_deref(),
+            Some("-1001234567890")
+        );
         assert_eq!(normalize_chat_id("@canal"), None);
         assert_eq!(normalize_chat_id("+56912345678"), None);
         assert_eq!(normalize_chat_id("12"), None);

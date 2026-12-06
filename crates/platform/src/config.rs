@@ -111,7 +111,9 @@ impl Config {
             telegram_operator_chat_id: optional("TELEGRAM_OPERATOR_CHAT_ID").and_then(|raw| {
                 let chat_id = crate::telegram::normalize_chat_id(&raw);
                 if chat_id.is_none() {
-                    tracing::warn!("TELEGRAM_OPERATOR_CHAT_ID must be a numeric chat id; ignoring it");
+                    tracing::warn!(
+                        "TELEGRAM_OPERATOR_CHAT_ID must be a numeric chat id; ignoring it"
+                    );
                 }
                 chat_id
             }),
