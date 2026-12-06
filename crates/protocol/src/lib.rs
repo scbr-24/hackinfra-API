@@ -86,7 +86,7 @@ pub struct ContextSpec {
     #[serde(default)]
     pub note: Option<String>,
     #[serde(default)]
-    pub secret_refs: Vec<Uuid>,
+    pub secret_refs: std::collections::BTreeMap<String, Uuid>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

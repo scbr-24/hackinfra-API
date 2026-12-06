@@ -672,6 +672,65 @@ pub async fn complete(
         }
     }
 
+    if kind == "investigation" {
+        if let Some(findings) = body.result.get("findings").and_then(Value::as_array) {
+            let service_id: Uuid = sqlx::query_scalar("SELECT service_id FROM jobs WHERE id=$1")
+                .bind(job_id)
+                .fetch_one(&mut *tx)
+                .await?;
+            let host: String = sqlx::query_scalar("SELECT host FROM services WHERE id=$1")
+                .bind(service_id)
+                .fetch_one(&mut *tx)
+                .await?;
+            for finding in findings {
+                let fingerprint = finding
+                    .get("fingerprint")
+                    .and_then(Value::as_str)
+                    .unwrap_or("agent-authenticated");
+                let title = finding
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Hallazgo autenticado");
+                let severity = finding
+                    .get("severity")
+                    .and_then(Value::as_str)
+                    .unwrap_or("medium");
+                let port = finding.get("port").and_then(Value::as_i64).unwrap_or(0) as i32;
+                let cwe = finding.get("cwe").and_then(Value::as_str);
+                let impact = finding.get("impact").and_then(Value::as_str);
+                let fix_note = finding.get("fix_note").and_then(Value::as_str);
+                let seq: i64 = sqlx::query_scalar(
+                    "UPDATE tenants SET next_finding_seq = next_finding_seq + 1
+                     WHERE id = $1 RETURNING next_finding_seq - 1",
+                )
+                .bind(tenant_id)
+                .fetch_one(&mut *tx)
+                .await?;
+                sqlx::query(
+                    "INSERT INTO findings
+                     (tenant_id, seq, service_id, fingerprint, host, port, title, severity,
+                      status, stage, impact, validation, corpus_id)
+                     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'investigating','exploiting',$9,$10,$11)
+                     ON CONFLICT (service_id, fingerprint) DO UPDATE SET
+                       last_seen_at = now(), updated_at = now(), impact = COALESCE($9, findings.impact)",
+                )
+                .bind(tenant_id)
+                .bind(seq)
+                .bind(service_id)
+                .bind(fingerprint)
+                .bind(&host)
+                .bind(port)
+                .bind(title)
+                .bind(severity)
+                .bind(impact)
+                .bind(fix_note)
+                .bind(cwe)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+    }
+
     for file in &body.files {
         let key = format!("{tenant_id}/{job_id}/{}", file.name);
         sqlx::query(

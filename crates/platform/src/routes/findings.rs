@@ -442,7 +442,7 @@ pub async fn submit_context(
         .bind(&ciphertext)
         .fetch_one(&mut *tx)
         .await?;
-        secret_refs.push(secret_id);
+        secret_refs.push((key.clone(), secret_id));
     }
 
     let budget: i64 = sqlx::query_scalar(&format!(
@@ -460,11 +460,16 @@ pub async fn submit_context(
         _ => 4,
     };
     let text_values = serde_json::Value::Object(text_values);
+    let secret_map: serde_json::Map<String, serde_json::Value> = secret_refs
+        .iter()
+        .map(|(key, id)| (key.clone(), json!(id.to_string())))
+        .collect();
     let context = json!({
         "request_id": body.request_id,
         "message": request.get::<String, _>("message"),
         "values": text_values.clone(),
         "note": if note.is_empty() { None } else { Some(note.clone()) },
+        "secret_refs": secret_map,
     });
     let job_id: Uuid = sqlx::query_scalar(
         "INSERT INTO jobs
@@ -480,7 +485,7 @@ pub async fn submit_context(
     .bind(priority)
     .bind(budget)
     .bind(&context)
-    .bind(&secret_refs)
+    .bind(secret_refs.iter().map(|(_, id)| *id).collect::<Vec<_>>())
     .fetch_one(&mut *tx)
     .await?;
     sqlx::query(
