@@ -21,7 +21,7 @@ pub fn router(state: AppState) -> Router {
         .route("/me", get(auth::me))
         .route("/org", get(auth::org))
         .route("/services", get(services::list).post(services::create))
-        .route("/services/{id}", get(services::get))
+        .route("/services/{id}", get(services::get).delete(services::delete))
         .route("/services/{id}/verify", post(services::verify))
         .route("/services/{id}/scans", get(scans::by_service).post(scans::create))
         .route("/scans", get(scans::list))

@@ -166,3 +166,76 @@ fn row_to_view(row: sqlx::postgres::PgRow) -> ServiceView {
         created_at: row.get("created_at"),
     }
 }
+
+pub async fn delete(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path(id): Path<Uuid>,
+) -> ApiResult<axum::http::StatusCode> {
+    user.require_manager()?;
+    let mut tx = state.db.begin().await?;
+    let exists: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM services
+         WHERE id = $1 AND tenant_id = $2 AND deleted_at IS NULL FOR UPDATE",
+    )
+    .bind(id)
+    .bind(user.tenant_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if exists.is_none() {
+        return Err(ApiError::not_found());
+    }
+
+    // Cancel queued work. Running leases receive a cancel command and the
+    // runner reports CANCELLED; the reaper also releases them if the runner is dead.
+    sqlx::query(
+        "UPDATE jobs SET state='CANCELLED', error_code='cancelled',
+         error_detail='service deleted', finished_at=now()
+         WHERE service_id=$1 AND tenant_id=$2 AND state='QUEUED'",
+    )
+    .bind(id)
+    .bind(user.tenant_id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "UPDATE scans SET status='failed', completed_at=now()
+         WHERE id IN (
+             SELECT scan_id FROM jobs
+             WHERE service_id=$1 AND tenant_id=$2 AND state='CANCELLED'
+               AND scan_id IS NOT NULL
+         )",
+    )
+    .bind(id)
+    .bind(user.tenant_id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO lease_commands (lease_id, command, requested_by)
+         SELECT l.id, 'cancel', $3
+         FROM leases l JOIN jobs j ON j.id=l.job_id
+         WHERE j.service_id=$1 AND j.tenant_id=$2 AND l.released_at IS NULL",
+    )
+    .bind(id)
+    .bind(user.tenant_id)
+    .bind(user.id)
+    .execute(&mut *tx)
+    .await?;
+
+    sqlx::query("UPDATE services SET deleted_at=now() WHERE id=$1 AND tenant_id=$2")
+        .bind(id)
+        .bind(user.tenant_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "INSERT INTO audit_log (tenant_id, user_id, action, resource_type, resource_id, detail)
+         VALUES ($1,$2,'service.delete','service',$3,$4)",
+    )
+    .bind(user.tenant_id)
+    .bind(user.id)
+    .bind(id.to_string())
+    .bind(json!({ "host": id }))
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(axum::http::StatusCode::NO_CONTENT)
+}
