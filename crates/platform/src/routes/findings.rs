@@ -67,18 +67,6 @@ pub async fn list(
                  WHERE j.finding_id=f.id AND j.kind='investigation'
                  ORDER BY j.created_at DESC LIMIT 1) AS investigation,
                 (SELECT jsonb_build_object(
-                            'state', lower(j.state),
-                            'outcome', CASE WHEN j.state='COMPLETED' AND EXISTS (
-                                            SELECT 1 FROM patches p WHERE p.job_id=j.id)
-                                          THEN 'patch_ready'
-                                          WHEN j.state='COMPLETED' THEN 'no_patch'
-                                          ELSE NULL END,
-                            'job_id', j.id,
-                            'finished_at', j.finished_at)
-                 FROM jobs j
-                 WHERE j.finding_id=f.id AND j.kind='investigation'
-                 ORDER BY j.created_at DESC LIMIT 1) AS investigation,
-                (SELECT jsonb_build_object(
                             'id', r.id,
                             'message', r.message,
                             'fields', r.fields,
@@ -107,6 +95,18 @@ pub async fn get(
         "SELECT f.id, f.seq, f.service_id, f.host, f.port, f.software, f.title,
                 f.description, f.severity, f.status, f.stage, f.impact, f.validation,
                 NULL::text AS cve, f.corpus_id AS cwe, f.created_at, f.updated_at,
+                (SELECT jsonb_build_object(
+                            'state', lower(j.state),
+                            'outcome', CASE WHEN j.state='COMPLETED' AND EXISTS (
+                                            SELECT 1 FROM patches p WHERE p.job_id=j.id)
+                                          THEN 'patch_ready'
+                                          WHEN j.state='COMPLETED' THEN 'no_patch'
+                                          ELSE NULL END,
+                            'job_id', j.id,
+                            'finished_at', j.finished_at)
+                 FROM jobs j
+                 WHERE j.finding_id=f.id AND j.kind='investigation'
+                 ORDER BY j.created_at DESC LIMIT 1) AS investigation,
                 (SELECT jsonb_build_object(
                             'id', r.id,
                             'message', r.message,
