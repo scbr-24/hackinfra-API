@@ -731,6 +731,28 @@ Nota: los jobs fallidos no suben evidencia; queda solo en la laptop del runner.
 
 ---
 
+## 12.a Generacion de codigo real
+
+La investigacion puede descargar el repo a una copia temporal en el runner:
+
+```http
+GET /internal/v1/leases/{id}/repo
+x-runner-token: ...
+```
+
+El backend usa el token GitHub de la organizacion y devuelve un tarball de la
+rama configurada. El runner:
+
+1. extrae el tarball en un directorio temporal;
+2. selecciona hasta 6 archivos relevantes por titulo, impacto y ruta del finding;
+3. manda solo esos fragmentos al modelo;
+4. pide un unified diff;
+5. ejecuta `git apply --check` sobre la copia temporal;
+6. si aplica, escribe `artifacts/patch.diff` en la evidencia.
+
+El repo real nunca se modifica ni se prueba. La copia temporal se borra. El PR
+solo se crea despues de aprobar.
+
 ## 12.b Pull request automatico
 
 Si `GITHUB_TOKEN` esta configurado, `apply_patch` y `hub` son `true`.

@@ -90,6 +90,7 @@ pub fn router(state: AppState) -> Router {
             "/leases/{lease_id}/secrets/resolve",
             post(internal::resolve_secret),
         )
+        .route("/leases/{lease_id}/repo", get(internal::repo))
         .route("/uploads/{*key}", put(internal::upload));
 
     Router::new()

@@ -207,13 +207,17 @@ pub async fn lease(
     let _finding_id: Option<Uuid> = row.get("finding_id");
     let job_context: Option<Value> = row.get("context");
     let secret_refs: Vec<Uuid> = row.get("secret_refs");
-    let service = sqlx::query("SELECT host, ports, repo FROM services WHERE id = $1")
-        .bind(service_id)
-        .fetch_one(&mut *tx)
-        .await?;
+    let service = sqlx::query(
+        "SELECT host, ports, repo, repo_provider, branches FROM services WHERE id = $1",
+    )
+    .bind(service_id)
+    .fetch_one(&mut *tx)
+    .await?;
     let host: String = service.get("host");
     let ports: Vec<i32> = service.get("ports");
     let repo: Option<String> = service.get("repo");
+    let repo_provider: Option<String> = service.get("repo_provider");
+    let branches: Vec<String> = service.get("branches");
     let target_port = ports.first().copied().unwrap_or(443);
     let target_ip = tokio::net::lookup_host((host.as_str(), target_port as u16))
         .await
@@ -285,7 +289,7 @@ pub async fn lease(
 
     let finding = if kind == "investigation" {
         let f = sqlx::query(
-            "SELECT f.id, f.title, f.severity, f.port, f.corpus_id AS cwe, f.impact, f.hint
+            "SELECT f.id, f.title, f.severity, f.port, f.corpus_id AS cwe, f.impact, f.hint, f.path
              FROM findings f JOIN jobs j ON j.finding_id = f.id WHERE j.id = $1",
         )
         .bind(job_id)
@@ -300,6 +304,7 @@ pub async fn lease(
                 "hint": row.get::<Option<String>, _>("hint"),
                 "title": row.get::<String, _>("title"),
                 "severity": row.get::<String, _>("severity"),
+                "path": row.get::<Option<String>, _>("path"),
                 "cve": null,
                 "cwe": cwe,
             })
@@ -330,6 +335,11 @@ pub async fn lease(
             }))
         } else { None },
         "parent_scan_id": null,
+        "service_repo": {
+            "repo": repo,
+            "repo_provider": repo_provider,
+            "branches": branches,
+        },
         "context": job_context,
         "secret_refs": secret_refs,
         "progress": null,
@@ -479,6 +489,91 @@ pub struct UploadQuery {
     pub token: String,
 }
 
+pub async fn repo(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(lease_id): Path<Uuid>,
+) -> ApiResult<axum::response::Response> {
+    let (runner_id, _) = runner(&state, &headers).await?;
+    let (job_id, tenant_id) = lease_job(&state, lease_id, runner_id).await?;
+    let row = sqlx::query(
+        "SELECT s.repo, s.repo_provider, s.branches
+         FROM jobs j JOIN services s ON s.id=j.service_id
+         WHERE j.id=$1",
+    )
+    .bind(job_id)
+    .fetch_one(&state.db)
+    .await?;
+    use sqlx::Row;
+    let repo: Option<String> = row.get("repo");
+    let provider: Option<String> = row.get("repo_provider");
+    let branches: Vec<String> = row.get("branches");
+    if provider.as_deref() != Some("github") {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "repo_required",
+            "El servicio no tiene repo GitHub",
+        ));
+    }
+    let repo = repo.ok_or_else(|| {
+        ApiError::new(
+            StatusCode::CONFLICT,
+            "repo_required",
+            "El servicio no tiene repo",
+        )
+    })?;
+    let token = crate::integrations::token_for(&state, tenant_id)
+        .await
+        .map_err(|err| {
+            tracing::error!(error = %err, "read github token for repo");
+            ApiError::internal()
+        })?
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::CONFLICT,
+                "github_token_missing",
+                "No hay token GitHub configurado",
+            )
+        })?;
+    let branch = branches.first().cloned().unwrap_or_else(|| "main".into());
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(60))
+        .build()
+        .map_err(|_| ApiError::internal())?;
+    let response = client
+        .get(format!(
+            "{}/repos/{repo}/tarball/{branch}",
+            state.config.github_api_url
+        ))
+        .bearer_auth(&token)
+        .header("accept", "application/vnd.github+json")
+        .header("user-agent", "HackInfra")
+        .send()
+        .await
+        .map_err(|err| {
+            tracing::error!(error = %err, "download github tarball");
+            ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "github_unreachable",
+                "No se pudo descargar el repositorio",
+            )
+        })?;
+    if !response.status().is_success() {
+        return Err(ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "github_repo_error",
+            format!("GitHub tarball returned {}", response.status()),
+        ));
+    }
+    let bytes = response.bytes().await.map_err(|_| ApiError::internal())?;
+    let mut out = axum::response::Response::new(axum::body::Body::from(bytes));
+    out.headers_mut().insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static("application/gzip"),
+    );
+    Ok(out)
+}
+
 pub async fn upload(
     State(state): State<AppState>,
     Path(key): Path<String>,
@@ -586,6 +681,7 @@ pub async fn complete(
                     .and_then(Value::as_str)
                     .unwrap_or("medium");
                 let port = finding.get("port").and_then(Value::as_i64).unwrap_or(0) as i32;
+                let path = finding.get("path").and_then(Value::as_str);
                 let cwe = finding.get("cwe").and_then(Value::as_str);
                 let impact = finding.get("impact").and_then(Value::as_str);
                 let fix_note = finding.get("fix_note").and_then(Value::as_str);
@@ -603,10 +699,10 @@ pub async fn complete(
                 let id: Uuid = sqlx::query_scalar(
                     "INSERT INTO findings
                      (tenant_id, seq, service_id, fingerprint, host, port, title, severity,
-                      status, stage, impact, validation, corpus_id, hint, first_seen_scan_id,
+                      status, stage, impact, validation, corpus_id, hint, path, first_seen_scan_id,
                       last_seen_scan_id)
                      VALUES ($1,$2,(SELECT service_id FROM jobs WHERE id=$3),$4,$5,$6,$7,$8,
-                             'investigating','exploiting',$9,$10,$11,$12,$13,$13)
+                             'investigating','exploiting',$9,$10,$11,$12,$14,$13,$13)
                      ON CONFLICT (service_id, fingerprint) DO UPDATE SET
                        last_seen_scan_id = $13, last_seen_at = now(), updated_at = now(),
                        status = CASE WHEN findings.status = 'rejected'
@@ -627,6 +723,7 @@ pub async fn complete(
                 .bind(fix_note)
                 .bind(cwe)
                 .bind(cwe)
+                .bind(path)
                 .bind(scan_id)
                 .fetch_one(&mut *tx)
                 .await?;
@@ -718,6 +815,7 @@ pub async fn complete(
                     .and_then(Value::as_str)
                     .unwrap_or("medium");
                 let port = finding.get("port").and_then(Value::as_i64).unwrap_or(0) as i32;
+                let path = finding.get("path").and_then(Value::as_str);
                 let cwe = finding.get("cwe").and_then(Value::as_str);
                 let impact = finding.get("impact").and_then(Value::as_str);
                 let fix_note = finding.get("fix_note").and_then(Value::as_str);
@@ -731,8 +829,8 @@ pub async fn complete(
                 sqlx::query(
                     "INSERT INTO findings
                      (tenant_id, seq, service_id, fingerprint, host, port, title, severity,
-                      status, stage, impact, validation, corpus_id)
-                     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'investigating','exploiting',$9,$10,$11)
+                      status, stage, impact, validation, corpus_id, path)
+                     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'investigating','exploiting',$9,$10,$11,$12)
                      ON CONFLICT (service_id, fingerprint) DO UPDATE SET
                        last_seen_at = now(), updated_at = now(), impact = COALESCE($9, findings.impact)",
                 )
@@ -747,6 +845,7 @@ pub async fn complete(
                 .bind(impact)
                 .bind(fix_note)
                 .bind(cwe)
+                .bind(path)
                 .execute(&mut *tx)
                 .await?;
             }
